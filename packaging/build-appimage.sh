@@ -20,7 +20,10 @@ app="$work/AppDir"
 install -Dm755 "$repo/wm-wallpaper-engine.py" "$app/usr/bin/wm-wallpaper-engine.py"
 python3 "$repo/wm-wallpaper-engine.py" _icon > "$app/wm-wallpaper-engine.svg"
 install -Dm644 "$app/wm-wallpaper-engine.svg" "$app/usr/share/icons/hicolor/scalable/apps/wm-wallpaper-engine.svg"
-ln -s wm-wallpaper-engine.svg "$app/.DirIcon"
+# appimagetool wants a PNG .DirIcon (future releases refuse an SVG one).
+command -v rsvg-convert >/dev/null || { echo "rsvg-convert (librsvg) is required." >&2; exit 1; }
+rsvg-convert -w 256 -h 256 "$app/wm-wallpaper-engine.svg" -o "$app/.DirIcon"
+cp "$app/.DirIcon" "$app/wm-wallpaper-engine.png"
 
 cat > "$app/wm-wallpaper-engine.desktop" <<'DESKTOP'
 [Desktop Entry]

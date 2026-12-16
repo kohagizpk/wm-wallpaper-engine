@@ -18,7 +18,7 @@ jobs:
 
       - name: Test
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg librsvg2-bin
           python3 -m unittest discover -s tests
 
       - name: Fetch appimagetool
