@@ -88,6 +88,27 @@ class CoreTest(unittest.TestCase):
         self.assertNotIn(item.key, after["assignments"].values())
         self.assertNotIn(item.key, after["favorites"])
 
+    def test_install_desktop_roundtrip(self):
+        we = self.we
+        print_msg = we.install_desktop()
+        desktop, icon, link = we._desktop_paths()
+        self.assertIn(str(link), print_msg)
+        self.assertTrue(icon.read_text().startswith("<svg"))
+        entry = desktop.read_text()
+        self.assertIn(f'Exec="{link}" gui', entry)
+        self.assertIn("Icon=wm-wallpaper-engine", entry)
+        self.assertEqual(link.resolve(), (ROOT / "wm-wallpaper-engine.py").resolve())
+        we.uninstall_desktop()
+        self.assertFalse(desktop.exists() or icon.exists() or link.is_symlink())
+
+    def test_self_command_ignores_foreign_appimage(self):
+        os.environ["APPIMAGE"] = str(ROOT / "README.md")  # some other AppImage's env leaking in
+        os.environ["APPDIR"] = "/tmp/.mount_other"
+        try:
+            self.assertEqual(self.we.self_command()[0], sys.executable)
+        finally:
+            os.environ.pop("APPIMAGE"); os.environ.pop("APPDIR")
+
     def test_steam_toggle_hides_steam_roots(self):
         steam = self.home / ".local/share/Steam/steamapps/workshop/content/431960/123456"
         steam.mkdir(parents=True)

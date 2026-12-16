@@ -33,18 +33,36 @@ On Arch: `linux-wallpaperengine` (or `linux-wallpaperengine-git`) is in the AUR,
 
 ## Install
 
+### AppImage
+
+Download `WM_Wallpaper_Engine-x86_64.AppImage` from the [latest release](https://github.com/kohagizpk/wm-wallpaper-engine/releases/latest), then:
+
+```bash
+chmod +x WM_Wallpaper_Engine-x86_64.AppImage
+./WM_Wallpaper_Engine-x86_64.AppImage install-desktop
+```
+
+`install-desktop` adds the app to Rofi (`rofi -show drun`) and other app menus, with its icon and search keywords, and links `wm-wallpaper-engine` into `~/.local/bin`. Keep the AppImage where it is; if you move it, run `install-desktop` again. `uninstall-desktop` removes all of that.
+
+The AppImage holds only the launcher. You still need the [requirements](#requirements) installed: `python3` (plus GTK4 for the window) and `linux-wallpaperengine`.
+
+If you use AppImageLauncher, it may offer to move the AppImage to `~/Applications` and create its own menu entry. Both ways work.
+
+### From source
+
 ```bash
 git clone https://github.com/kohagizpk/wm-wallpaper-engine.git
 cd wm-wallpaper-engine
 ./install.sh
 ```
 
-This links `wm-wallpaper-engine` into `~/.local/bin`, adds an app-menu entry and lists any missing dependencies.
+This does the same as `install-desktop`, pointing at the cloned script so that `git pull` updates it, and lists any missing dependencies.
 
 ## Usage
 
 ```bash
 wm-wallpaper-engine                         # open/close the visual launcher
+wm-wallpaper-engine menu                    # quick picker in Rofi (or Fuzzel)
 wm-wallpaper-engine import ~/Videos/rain.mp4 -m focused   # add a video and apply it
 wm-wallpaper-engine apply "rain" -m all      # by title, key, Workshop ID or folder
 wm-wallpaper-engine apply rain -m span       # one wallpaper across all monitors
@@ -123,11 +141,14 @@ When it is on:
 | `~/.cache/wm-wallpaper-engine/` | thumbnails, stills and the memory helper (safe to delete) |
 | `$XDG_RUNTIME_DIR/wm-wallpaper-engine/` | PID files, lock and the engine log |
 
-## Tests
+## Tests and building
 
 ```bash
 python3 -m unittest discover -s tests
+packaging/build-appimage.sh /path/to/appimagetool   # -> dist/WM_Wallpaper_Engine-x86_64.AppImage
 ```
+
+Pushing a `v*` tag makes GitHub Actions run the tests, build the AppImage and attach it to the release.
 
 ## License
 

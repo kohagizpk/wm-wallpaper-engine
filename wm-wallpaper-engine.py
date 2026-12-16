@@ -21,6 +21,7 @@ Usage:
     wm-wallpaper-engine status [--json]           Show current daemon & monitor status
     wm-wallpaper-engine list [--json]             List discovered wallpapers
     wm-wallpaper-engine steam on|off|status       Toggle the optional Steam integration
+    wm-wallpaper-engine install-desktop           Add to rofi/app menus and ~/.local/bin
     wm-wallpaper-engine workshop [ID|URL] [--user U] [-m MON]  Download from Steam Workshop
 """
 from __future__ import annotations
@@ -128,6 +129,91 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+
+
+def self_command() -> list[str]:
+    """argv that re-runs this program for detached helpers.
+
+    Inside an AppImage our files live on a mount that vanishes when the launching
+    process exits, so helpers re-run the AppImage itself instead.
+    """
+    appimage, appdir = os.environ.get("APPIMAGE"), os.environ.get("APPDIR")
+    me = Path(__file__).resolve()
+    if appimage and appdir and Path(appimage).is_file() and me.is_relative_to(Path(appdir).resolve()):
+        return [appimage]
+    return [sys.executable, str(me)]
+
+
+APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6d4aff"/><stop offset="1" stop-color="#e0457b"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd27a"/><stop offset="1" stop-color="#ff8a5c"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="22" y="30" width="84" height="56" rx="8" fill="#16121f"/>
+  <rect x="27" y="35" width="74" height="46" rx="4" fill="url(#sky)"/>
+  <circle cx="82" cy="48" r="7" fill="#fff3d6"/>
+  <path d="M27 81 L48 58 L62 71 L74 61 L101 81 Z" fill="#3b2a5c"/>
+  <rect x="54" y="86" width="20" height="8" fill="#16121f"/>
+  <rect x="44" y="94" width="40" height="6" rx="3" fill="#16121f"/>
+  <path d="M57 46 L57 66 L73 56 Z" fill="#ffffff" fill-opacity="0.9"/>
+</svg>
+"""
+
+
+def desktop_entry(exec_path: str) -> str:
+    quoted = '"' + exec_path.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$") + '"'
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=WM Wallpaper Engine\n"
+        "GenericName=Animated Wallpapers\n"
+        "Comment=Animated and video wallpapers for Wayland window managers\n"
+        f"Exec={quoted} gui\n"
+        f"Icon={APP_NAME}\n"
+        "Terminal=false\n"
+        "Categories=Settings;DesktopSettings;\n"
+        "Keywords=wallpaper;animated;live;video;background;steam;workshop;engine;\n"
+        f"StartupWMClass={APP_ID}\n"
+    )
+
+
+def _desktop_paths() -> tuple[Path, Path, Path]:
+    data = _xdg("XDG_DATA_HOME", ".local/share")
+    return (
+        data / "applications" / f"{APP_NAME}.desktop",
+        data / "icons/hicolor/scalable/apps" / f"{APP_NAME}.svg",
+        HOME / ".local/bin" / APP_NAME,
+    )
+
+
+def install_desktop() -> str:
+    """Register the app in launchers (rofi drun, app menus) and put a command on PATH."""
+    desktop, icon, link = _desktop_paths()
+    cmd = self_command()
+    target = cmd[0] if len(cmd) == 1 else cmd[1]  # the AppImage, or this script
+    atomic_write_text(icon, APP_ICON_SVG)
+    atomic_write_text(desktop, desktop_entry(str(link)))
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(target)
+    for refresh in (["update-desktop-database", str(desktop.parent)], ["gtk-update-icon-cache", "-qtf", str(icon.parents[3])]):
+        if shutil.which(refresh[0]):
+            subprocess.run(refresh, capture_output=True, check=False)
+    return f"Installed {link} -> {target}\nLauncher entry: {desktop}"
+
+
+def uninstall_desktop() -> str:
+    removed = [str(p) for p in _desktop_paths() if p.is_symlink() or p.exists()]
+    for path in _desktop_paths():
+        if path.is_symlink() or path.exists():
+            path.unlink()
+    return "Removed: " + (", ".join(removed) if removed else "nothing to remove")
 
 
 def notify(title: str, body: str = "", urgency: str = "normal") -> None:
@@ -1382,7 +1468,7 @@ def _sync_occlusion_watcher(state: dict[str, Any]) -> None:
         except (OSError, ValueError):
             pass
     subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "_occlusion-watcher"],
+        self_command() + ["_occlusion-watcher"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1528,13 +1614,7 @@ def start_or_restart_daemon(
     if want_wallust and primary_item is not None and shot_path is not None:
         fallback = extract_fallback_still(primary_item)
         subprocess.Popen(
-            [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "_sync-wallust",
-                str(shot_path),
-                str(fallback) if fallback else "",
-            ],
+            self_command() + ["_sync-wallust", str(shot_path), str(fallback) if fallback else ""],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -3753,6 +3833,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("shot_path")
     p_sync.add_argument("fallback_path", nargs="?", default="")
 
+    sub.add_parser("install-desktop", help="Add to app launchers (rofi, menus) and to ~/.local/bin")
+    sub.add_parser("uninstall-desktop", help="Remove the launcher entry, icon and command link")
+    sub.add_parser("_icon", help=argparse.SUPPRESS)
+
     sub.add_parser("_occlusion-watcher")
 
     return parser
@@ -3765,6 +3849,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "_sync-wallust":
         return _sync_wallust_worker(args.shot_path, args.fallback_path)
+    if cmd == "install-desktop":
+        print(install_desktop())
+        return 0
+    if cmd == "uninstall-desktop":
+        print(uninstall_desktop())
+        return 0
+    if cmd == "_icon":
+        sys.stdout.write(APP_ICON_SVG)
+        return 0
     if cmd == "_occlusion-watcher":
         return _run_occlusion_watcher()
 
