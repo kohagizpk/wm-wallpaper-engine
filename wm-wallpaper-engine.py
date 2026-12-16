@@ -3,7 +3,7 @@
 
 Drives `linux-wallpaperengine` on any wlroots compositor (MangoWM, Hyprland, Sway,
 niri, ...). Works without Steam using your own videos; Steam Workshop is an
-optional feature. MangoWM/Victoria and Wallust integrations are auto-detected.
+optional feature. MangoWM (mmsg) and Wallust integrations are auto-detected.
 
 Usage:
     wm-wallpaper-engine [gui|toggle]              Toggle or open GTK4 visual launcher
@@ -59,8 +59,6 @@ def _xdg(var: str, fallback: str) -> Path:
 
 STATE_DIR = _xdg("XDG_STATE_HOME", ".local/state") / APP_NAME
 STATE_FILE = STATE_DIR / "state.json"
-# Read once if STATE_FILE is missing: users coming from the Victoria dotfiles keep their setup.
-LEGACY_STATE_FILE = _xdg("XDG_STATE_HOME", ".local/state") / "victoria/wallpaperengine.json"
 CACHE_BASE = _xdg("XDG_CACHE_HOME", ".cache")
 CACHE_DIR = CACHE_BASE / APP_NAME
 THUMBS_DIR = CACHE_DIR / "thumbs"
@@ -72,8 +70,6 @@ DATA_DIR = _xdg("XDG_DATA_HOME", ".local/share") / APP_NAME
 LIBRARY_DIR = DATA_DIR / "library"        # videos imported by the user
 STEAMCMD_DIR = DATA_DIR / "steamcmd"      # optional Workshop downloads
 ASSETS_STUB_DIR = DATA_DIR / "assets-stub"
-# Optional MangoWM / Victoria dotfiles integration: every use checks the file exists.
-MANGO_DIR = HOME / ".config/mango"
 
 APP_ID = "io.github.kohagizpk.WmWallpaperEngine"
 WORKSHOP_APP_ID = "431960"
@@ -93,7 +89,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "auto_unload": "off",   # "off" | "fullscreen" | "tiled"
     "scaling": "fill",      # "fill" | "fit" | "stretch" | "default"
     "clamp": "border",      # "border" | "clamp" | "repeat"
-    "layer": "bottom",      # "bottom" (sits above awww, below windows) | "background"
+    "layer": "bottom",      # "bottom" (above a static wallpaper daemon, below windows) | "background"
     "silent": False,
     "volume": 15,
     "automute": True,
@@ -236,10 +232,9 @@ def terminate_pid(pid: int, start_token: str | None = None, timeout_sec: float =
 
 def load_state() -> dict[str, Any]:
     state = json.loads(json.dumps(DEFAULT_STATE))
-    src = STATE_FILE if STATE_FILE.is_file() else LEGACY_STATE_FILE
-    if src.is_file():
+    if STATE_FILE.is_file():
         try:
-            loaded = json.loads(src.read_text(encoding="utf-8"))
+            loaded = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 for key, default_val in DEFAULT_STATE.items():
                     if key in loaded and isinstance(loaded[key], type(default_val)):
@@ -1352,34 +1347,6 @@ def _stop_running_unlocked(rt: Path) -> bool:
     return stopped_any
 
 
-def _restore_static_wallust_bg() -> None:
-    """Re-apply Wallust palette from the active static `awww` wallpaper when WE stops."""
-    theme_script = MANGO_DIR / "scripts/theme.py"
-    reload_script = MANGO_DIR / "scripts/wallust-reload.sh"
-    if not theme_script.is_file() or not reload_script.is_file():
-        return
-    try:
-        res = subprocess.run(
-            [sys.executable, str(theme_script), "active-wallpaper"],
-            capture_output=True,
-            text=True,
-            timeout=4,
-            check=False,
-        )
-        active_img = res.stdout.strip()
-        if res.returncode == 0 and active_img and Path(active_img).is_file():
-            subprocess.Popen(
-                ["bash", str(reload_script), active_img],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-            )
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
 def _stop_watcher_unlocked(rt: Path) -> None:
     wpid_file = rt / "wallpaperengine-occlusion.pid.json"
     if wpid_file.is_file():
@@ -1443,10 +1410,9 @@ def engine_spawn_env(state: dict[str, Any], has_web: bool) -> dict[str, str]:
     return env
 
 
-def stop_daemon(update_enabled: bool = True, restore_theme: bool = True, keep_watcher: bool = False) -> bool:
+def stop_daemon(update_enabled: bool = True, keep_watcher: bool = False) -> bool:
     rt = runtime_dir()
     rt.mkdir(mode=0o700, parents=True, exist_ok=True)
-    want_restore = False
     with (rt / "wallpaperengine.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         stopped = _stop_running_unlocked(rt)
@@ -1454,13 +1420,9 @@ def stop_daemon(update_enabled: bool = True, restore_theme: bool = True, keep_wa
             _stop_watcher_unlocked(rt)
         if update_enabled:
             state = load_state()
-            was_enabled = bool(state.get("enabled"))
-            want_restore = bool(restore_theme and (stopped or was_enabled) and state.get("wallust_sync", True))
             state["enabled"] = False
             state["suspended_for_performance"] = False
             save_state(state)
-    if want_restore:
-        _restore_static_wallust_bg()
     return stopped
 
 
@@ -1792,9 +1754,6 @@ def _run_occlusion_watcher() -> int:
 
 def theme_hook() -> list[str] | None:
     """Command that recolors the desktop from an image (image path is appended)."""
-    victoria = MANGO_DIR / "scripts/wallust-reload.sh"
-    if victoria.is_file():
-        return ["bash", str(victoria)]
     if shutil.which("wallust"):
         return ["wallust", "run"]
     return None
@@ -1873,13 +1832,13 @@ def assign_and_apply(
     return start_or_restart_daemon(st, sync_theme=True)
 
 
-def clear_monitor(target: str = "all", restore_theme: bool = True) -> tuple[bool, str]:
-    """Clear Wallpaper Engine on one monitor or all monitors (revealing static awww)."""
+def clear_monitor(target: str = "all") -> tuple[bool, str]:
+    """Clear the engine on one or all monitors (revealing the static wallpaper underneath)."""
     st = load_state()
     monitors = get_monitors()
     t = (target or "all").strip()
     if t in ("all", ""):
-        stopped = stop_daemon(update_enabled=True, restore_theme=restore_theme)
+        stopped = stop_daemon(update_enabled=True)
         return True, "Wallpaper Engine stopped on all monitors." if stopped else "Already stopped."
 
     mon_name = focused_monitor_name(monitors) if t == "focused" else t
@@ -1893,7 +1852,7 @@ def clear_monitor(target: str = "all", restore_theme: bool = True) -> tuple[bool
     remaining = [m.name for m in monitors if st.get("assignments", {}).get(m.name)]
     save_state(st)
     if not remaining:
-        stop_daemon(update_enabled=True, restore_theme=restore_theme)
+        stop_daemon(update_enabled=True)
         return True, f"Cleared {mon_name}; no monitors left, engine stopped."
     return start_or_restart_daemon(st, sync_theme=False)
 
@@ -1927,14 +1886,6 @@ def preview_in_window(item: WallpaperItem, state: dict[str, Any] | None = None) 
 # ---------------------------------------------------------------------------
 # Fast Rofi / Fuzzel Quick Menu
 # ---------------------------------------------------------------------------
-
-def themed_config(gen_name: str, fallback_rel: str) -> Path | None:
-    """Victoria's menu theme when present; None lets rofi/fuzzel use the user's own config."""
-    for cand in (MANGO_DIR / "local/current" / gen_name, MANGO_DIR / fallback_rel):
-        if cand.is_file():
-            return cand
-    return None
-
 
 def run_quick_menu() -> int:
     state = load_state()
@@ -1995,8 +1946,7 @@ def run_quick_menu() -> int:
         label = f"{prefix}{item.title}"
         entries.append((label, str(thumb) if thumb else None, ("apply", item)))
 
-    if shutil.which("rofi") and (os.environ.get("WMWE_MENU") or os.environ.get("VICTORIA_MENU")) != "fuzzel":
-        theme_path = themed_config("rofi-control-center.rasi", "config/rofi/control-center.rasi")
+    if shutil.which("rofi") and os.environ.get("WMWE_MENU") != "fuzzel":
         payload_lines: list[str] = []
         for label, icon, _ in entries:
             clean = " ".join(label.splitlines())
@@ -2022,7 +1972,6 @@ def run_quick_menu() -> int:
                 "i",
                 "-p",
                 prompt,
-                *(["-theme", str(theme_path)] if theme_path else []),
                 "-theme-str",
                 override,
             ],
@@ -2032,7 +1981,6 @@ def run_quick_menu() -> int:
             check=False,
         )
     elif shutil.which("fuzzel"):
-        fuzzel_cfg = themed_config("fuzzel.ini", "config/fuzzel.ini")
         payload = "\n".join(" ".join(lbl.splitlines()) for lbl, _, _ in entries)
         res = subprocess.run(
             [
@@ -2041,7 +1989,6 @@ def run_quick_menu() -> int:
                 "--index",
                 "--prompt",
                 f"Wallpaper Engine ({foc}) ❯ ",
-                *(["--config", str(fuzzel_cfg)] if fuzzel_cfg else []),
             ],
             input=payload,
             text=True,
@@ -2096,47 +2043,14 @@ def run_quick_menu() -> int:
 # GTK4 Visual Launcher
 # ---------------------------------------------------------------------------
 
-def read_victoria_palette() -> dict[str, str]:
-    colors = {
+def read_palette() -> dict[str, str]:
+    return {
         "background": "#15131a",
         "foreground": "#ece7f0",
         "color0": "#1f1c26",
         "color5": "#b9413e",
         "color8": "#5e5869",
     }
-    css_candidates = [
-        MANGO_DIR / "local/current/waybar-colors.css",
-        MANGO_DIR / "waybar/colors.css",
-    ]
-    for path in css_candidates:
-        if path.is_file():
-            try:
-                found = dict(re.findall(r"@define-color\s+(\w+)\s+(#[0-9A-Fa-f]{6});", path.read_text()))
-                colors.update(found)
-                break
-            except OSError:
-                pass
-    json_palette = CACHE_BASE / "wallust/victoria-palette.json"
-    if json_palette.is_file():
-        try:
-            raw = json.loads(json_palette.read_text())
-            for k, v in raw.items():
-                if isinstance(v, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", v):
-                    colors.setdefault(k, v)
-        except (OSError, ValueError):
-            pass
-    # Ensure accent isn't near-grayscale pure black/dark if monochrome wallpaper was active
-    accent = colors.get("color5", "#b9413e")
-    settings_file = MANGO_DIR / "local/settings.json"
-    if settings_file.is_file():
-        try:
-            s = json.loads(settings_file.read_text())
-            if s.get("color_mode") == "fixed" and re.fullmatch(r"#[0-9A-Fa-f]{6}", s.get("accent", "")):
-                colors["color5"] = s["accent"]
-        except (OSError, ValueError):
-            pass
-    _ = accent
-    return colors
 
 
 def toggle_existing_gui() -> bool:
@@ -2240,7 +2154,7 @@ def launch_gui(toggle: bool = False) -> int:
             GLib.timeout_add_seconds(3, self._periodic_status_tick)
 
         def _apply_css(self) -> None:
-            colors = read_victoria_palette()
+            colors = read_palette()
             bg = colors.get("background", "#15131a")
             fg = colors.get("foreground", "#ece7f0")
             accent = colors.get("color5", "#b9413e")
@@ -2930,7 +2844,7 @@ def launch_gui(toggle: bool = False) -> int:
             add_row(perf_card, "Scaling Mode", sc_dd)
 
             layers = ["bottom", "background"]
-            ly_dd = Gtk.DropDown.new_from_strings(["bottom (coexists with awww)", "background"])
+            ly_dd = Gtk.DropDown.new_from_strings(["bottom (above static wallpaper)", "background"])
             ly_dd.set_selected(0 if self.state_data.get("layer", "bottom") == "bottom" else 1)
             ly_dd.connect(
                 "notify::selected",
@@ -2999,7 +2913,7 @@ def launch_gui(toggle: bool = False) -> int:
             particles_sw.connect("state-set", lambda _w, s: self._switch_setting("disable_particles", not s))
             add_row(audio_card, "Particle Effects", particles_sw)
 
-            # Card 3: Desktop Integration (Wallust; Victoria/MangoWM when present)
+            # Card 3: Desktop Integration (Wallust)
             vic_card = make_card("Desktop Integration")
 
             wallust_sw = Gtk.Switch(active=bool(self.state_data.get("wallust_sync", True)))
@@ -3258,7 +3172,7 @@ def launch_gui(toggle: bool = False) -> int:
                 pill = Gtk.Box(spacing=8)
                 pill.add_css_class("monitor-pill")
                 active_title = active_map.get(m.name) if running else None
-                txt = f"{m.name}: {active_title}" if active_title else f"{m.name}: Static (awww)"
+                txt = f"{m.name}: {active_title}" if active_title else f"{m.name}: Static"
                 lbl = Gtk.Label(
                     label=txt,
                     ellipsize=Pango.EllipsizeMode.END,
@@ -4002,7 +3916,7 @@ def main(argv: list[str] | None = None) -> int:
         st = load_state()
         if not st.get("enabled") and not session_engine_pids():
             return 0
-        ok, _ = clear_monitor(args.monitor, restore_theme=False)
+        ok, _ = clear_monitor(args.monitor)
         return 0 if ok else 1
 
     if cmd == "toggle-mute":
@@ -4044,11 +3958,8 @@ def main(argv: list[str] | None = None) -> int:
                     if r.returncode == 0 and r.stdout.strip():
                         break
                 time.sleep(0.2)
-            # Don't run if Performance Mode overlay is currently active
-            perf_conf = MANGO_DIR / "local/performance.conf"
-            if perf_conf.is_file() and "animations=0" in perf_conf.read_text(encoding="utf-8", errors="replace"):
-                state["suspended_for_performance"] = True
-                save_state(state)
+            # Stay paused if a performance/game mode suspended us (resume-performance restarts it)
+            if state.get("suspended_for_performance"):
                 return 0
             ok, msg = start_or_restart_daemon(state, sync_theme=False)
             return 0 if ok else 1
