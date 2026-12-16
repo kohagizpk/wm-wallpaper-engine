@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests
 """
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,6 +44,101 @@ class CoreTest(unittest.TestCase):
             check=True,
         )
         return out
+
+    def test_combined_library_filters(self):
+        item = self.we.WallpaperItem(
+            "123456", "wall", "Straße at Night", "scene", "workshop", self.home,
+            workshop_id="123456", tags=["Neon City"], audio_reactive=True,
+        )
+        matches = self.we.matches_wallpaper
+        self.assertTrue(matches(item, "workshop", "scene", True, {item.key}, "CITY 123456 strasse"))
+        self.assertTrue(matches(item, "", "audio", False, set(), "  night   neon "))
+        self.assertFalse(matches(item, "local", "", False, set(), ""))
+        self.assertFalse(matches(item, "", "video", False, set(), ""))
+        self.assertFalse(matches(item, "", "", True, set(), ""))
+        self.assertFalse(matches(item, "", "", False, set(), "neon sunrise"))
+        item.audio_reactive = False
+        self.assertFalse(matches(item, "", "audio", False, set(), ""))
+
+    def test_property_captions_preserve_values(self):
+        props = self.we._parse_properties({"size": {
+            "text": "ui_editor_properties_particle_size", "type": "combo", "value": "1",
+            "options": [{"label": "ui_browse_properties_large", "value": "1"}],
+        }})
+        self.assertEqual(props[0].label, "Particle Size")
+        self.assertEqual(props[0].options, [("Large", "1")])
+        self.assertEqual(self.we._clean_label("<b>Music FX</b>", "key"), "Music FX")
+
+    def test_window_preview_without_steam(self):
+        we = self.we
+        item = we.WallpaperItem("clip", "wall", "Clip", "video", "local", self.home)
+        with patch.object(we, "find_assets_dir", return_value=None), patch("subprocess.Popen") as start:
+            we.preview_in_window(item)
+            cmd = start.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--assets-dir") + 1], str(we.ASSETS_STUB_DIR))
+            self.assertTrue(we.ASSETS_STUB_DIR.is_dir())
+            item.wp_type = "scene"
+            with self.assertRaisesRegex(ValueError, "assets"):
+                we.preview_in_window(item)
+            start.assert_called_once()
+
+    def test_gui_status_reuses_catalog_and_monitors(self):
+        we = self.we
+        with patch.object(we, "runtime_dir", return_value=self.home), \
+                patch.object(we, "session_engine_pids", return_value=[]), \
+                patch.object(we, "scan_wallpapers") as scan, patch.object(we, "get_monitors") as detect:
+            status = we.daemon_status([we.MonitorInfo("DP-1")], [])
+            self.assertEqual(status["active_wallpapers"], {})
+            self.assertEqual(status["monitors"][0]["name"], "DP-1")
+            scan.assert_not_called()
+            detect.assert_not_called()
+
+    def workshop_html(self, results, appid=431960):
+        data = {
+            "eresult": 1, "current_page": 2, "total_pages": 3, "total_count": 78,
+            "results": results,
+            "creator_player_link_details": [{"public_data": {"steamid": "42", "persona_name": "Sky"}}],
+        }
+        query = {"queryKey": ["workshop_browse", {"appid": appid}, 1], "state": {"data": data}}
+        context = {"renderContext": {"queryData": json.dumps({"queries": [query]})}}
+        return f'<script type="application/json" id="valve-ssr-data">{json.dumps(context)}</script>'
+
+    def test_workshop_search(self):
+        row = {
+            "publishedfileid": "1234567890", "consumer_appid": 431960, "creator": "42",
+            "title": "Rain & dusk", "file_size": "1048576", "subscriptions": 234,
+            "tags": [{"tag": "Video"}, {"tag": "1920 x 1080"}],
+        }
+        html = self.workshop_html([row, dict(row, banned=True), dict(row, consumer_appid=1),
+                                   dict(row, publishedfileid="not an ID")])
+        with patch.object(self.we, "_steam_get", return_value=html.encode()) as fetch:
+            page = self.we.workshop_search("rain & 雨", page=2, tag="Video")
+            url = urlsplit(fetch.call_args.args[0])
+            self.assertEqual(url.hostname, "steamcommunity.com")
+            self.assertEqual(parse_qs(url.query), {
+                "appid": ["431960"], "p": ["2"], "searchtext": ["rain & 雨"], "l": ["english"],
+                "requiredtags[]": ["Video"], "browsesort": ["textsearch"],
+            })
+        self.assertEqual((page.page, page.pages, page.total), (2, 3, 78))
+        self.assertEqual(len(page.items), 1)
+        item = page.items[0]
+        self.assertEqual((item.wid, item.title, item.creator), ("1234567890", "Rain & dusk", "Sky"))
+        self.assertEqual(item.summary, "Video  ·  1920 x 1080  ·  1.0 MB")
+
+    def test_workshop_empty_and_unexpected_responses(self):
+        self.assertEqual(self.we.parse_workshop_page(self.workshop_html([])).items, [])
+        for html in ("<html>Unavailable</html>", self.workshop_html([], appid=99)):
+            with self.assertRaisesRegex(ValueError, "Workshop"):
+                self.we.parse_workshop_page(html)
+
+    def test_workshop_disabled_and_untrusted_previews_do_not_connect(self):
+        self.we.save_state(dict(self.we.load_state(), steam_integration=False))
+        with patch.object(self.we, "_steam_get") as fetch:
+            with self.assertRaisesRegex(ValueError, "off"):
+                self.we.workshop_search("forest")
+            for url in ("file:///tmp/preview.jpg", "https://images.steamusercontent.com.example.org/ugc/1/abc/"):
+                self.assertEqual(self.we.workshop_preview(url), b"")
+            fetch.assert_not_called()
 
     def test_parse_workshop_id(self):
         p = self.we.parse_workshop_id
@@ -94,6 +192,7 @@ class CoreTest(unittest.TestCase):
         desktop, icon, link = we._desktop_paths()
         self.assertIn(str(link), print_msg)
         self.assertTrue(icon.read_text().startswith("<svg"))
+        self.assertEqual(icon.read_bytes(), (ROOT / "docs" / "wm-wallpaper-engine.svg").read_bytes())
         entry = desktop.read_text()
         self.assertIn(f'Exec="{link}" gui', entry)
         self.assertIn("Icon=wm-wallpaper-engine", entry)

@@ -31,6 +31,7 @@ import dataclasses
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -144,23 +145,34 @@ def self_command() -> list[str]:
     return [sys.executable, str(me)]
 
 
-APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#6d4aff"/><stop offset="1" stop-color="#e0457b"/>
-    </linearGradient>
-    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffd27a"/><stop offset="1" stop-color="#ff8a5c"/>
-    </linearGradient>
-  </defs>
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
-  <rect x="22" y="30" width="84" height="56" rx="8" fill="#16121f"/>
-  <rect x="27" y="35" width="74" height="46" rx="4" fill="url(#sky)"/>
-  <circle cx="82" cy="48" r="7" fill="#fff3d6"/>
-  <path d="M27 81 L48 58 L62 71 L74 61 L101 81 Z" fill="#3b2a5c"/>
-  <rect x="54" y="86" width="20" height="8" fill="#16121f"/>
-  <rect x="44" y="94" width="40" height="6" rx="3" fill="#16121f"/>
-  <path d="M57 46 L57 66 L73 56 Z" fill="#ffffff" fill-opacity="0.9"/>
+APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="3" y="3" width="122" height="122" rx="26" fill="#063bc3"/>
+  <g fill="none" stroke-width="7">
+    <path stroke="#55c3ff" d="M38 32A13 13 0 0 1 51 19H97A13 13 0 0 1 110 32V76A13 13 0 0 1 97 89H64A25 25 0 0 1 45 48"/>
+    <path stroke="white" d="M90 99A12 12 0 0 1 78 111H31A13 13 0 0 1 18 98V52A13 13 0 0 1 31 39H64A25 25 0 0 1 83 80"/>
+  </g>
+  <path fill="#55c3ff" d="M40 57H30Q28 57 28 59V69Q28 71 30 71H40L46 82 58 89V97Q58 99 60 99H68Q70 99 70 97V84L46 50Z"/>
+  <path fill="white" d="M88 71H98Q100 71 100 69V59Q100 57 98 57H89L85 50 92 43Q94 41 92 39L86 33Q84 31 82 33L75 40 65 37 78 71Z"/>
+  <path fill="#0b1422" d="M64 26C51 26 46 36 46 49 46 62 30 72 35 86L44 90Q64 101 84 90L93 86C98 72 82 62 82 49 82 36 77 26 64 26Z"/>
+  <path fill="white" d="M47 80C47 71 52 63 56 58H72C76 64 81 71 81 80 81 96 47 96 47 80Z"/>
+  <g fill="white">
+    <ellipse cx="57" cy="47" rx="6" ry="9"/>
+    <ellipse cx="71" cy="47" rx="6.5" ry="9"/>
+  </g>
+  <g fill="#0b1422">
+    <ellipse cx="59" cy="48" rx="2.8" ry="4.6"/>
+    <ellipse cx="69.5" cy="48" rx="3" ry="4.6"/>
+  </g>
+  <g fill="white">
+    <circle cx="58.5" cy="46" r="1.1"/>
+    <circle cx="69" cy="46" r="1.1"/>
+  </g>
+  <g fill="#ffbd24" stroke="#0b1422" stroke-width="2.5" stroke-linejoin="round">
+    <path d="M51 55Q64 43 77 55C76 59 67 64 64 64 60 64 52 59 51 55Z"/>
+    <path d="M57 92C59 89 51 77 47 77 44 77 43 81 40 81Q35 81 35 85L32 90Q31 93 36 93L50 96Q55 97 57 92Z"/>
+    <path d="M71 92C69 89 77 77 81 77 84 77 85 81 88 81Q93 81 93 85L96 90Q97 93 92 93L78 96Q73 97 71 92Z"/>
+  </g>
+  <path fill="#b95a05" d="M54 55Q64 59 74 55 65 62 54 55Z"/>
 </svg>
 """
 
@@ -220,7 +232,7 @@ def notify(title: str, body: str = "", urgency: str = "normal") -> None:
     if not shutil.which("notify-send"):
         return
     subprocess.run(
-        ["notify-send", "-a", "WM Wallpaper Engine", "-u", urgency, "-t", "3000", title, body],
+        ["notify-send", "-a", "WM Wallpaper Engine", "-i", APP_NAME, "-u", urgency, "-t", "3000", title, body],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
@@ -589,8 +601,10 @@ def _clean_label(raw: str, fallback: str) -> str:
     text = (raw or "").strip()
     if not text:
         return fallback
-    if text == "ui_browse_properties_scheme_color":
-        return "Scheme Color"
+    # Built-in projects often store a localization key instead of a caption.
+    prefix = re.match(r"ui_(?:browse|editor)_properties_(.+)$", text)
+    if prefix:
+        return prefix[1].replace("_", " ").title().replace(" Fx", " FX")
     text = re.sub(r"<[^>]+>", "", text).strip()
     return text or fallback
 
@@ -637,7 +651,8 @@ def _parse_properties(raw_props: Any) -> list[PropertyDef]:
         if ptype == "combo" and isinstance(spec.get("options"), list):
             for opt in spec["options"]:
                 if isinstance(opt, dict) and "value" in opt:
-                    options.append((str(opt.get("label", opt["value"])), str(opt["value"])))
+                    value = str(opt["value"])
+                    options.append((_clean_label(str(opt.get("label", value)), value), value))
         props.append(
             PropertyDef(
                 key=key,
@@ -888,6 +903,116 @@ def remove_local_item(item: WallpaperItem) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 WORKSHOP_BROWSE_URI = f"steam://url/SteamWorkshopPage/{WORKSHOP_APP_ID}"
+
+
+WORKSHOP_SORTS = (
+    ("textsearch", "Relevance"), ("trend", "Trending"),
+    ("mostrecent", "Newest"), ("totaluniquesubscribers", "Most subscribed"),
+)
+WORKSHOP_TAGS = ("", "Scene", "Video", "Web", "Audio responsive", "Approved", "Customizable")
+
+
+@dataclass(frozen=True)
+class WorkshopResult:
+    wid: str
+    title: str
+    creator: str
+    preview: str
+    description: str
+    tags: tuple[str, ...]
+    size: int
+    subscribers: int
+
+    @property
+    def summary(self) -> str:
+        kind = next((tag for tag in self.tags if tag in ("Scene", "Video", "Web")), "Wallpaper")
+        resolution = next((tag for tag in self.tags if re.search(r"\d+ x \d+", tag)), "")
+        size = f"{self.size / 1048576:.1f} MB" if self.size else ""
+        return "  ·  ".join(part for part in (kind, resolution, size) if part)
+
+
+@dataclass(frozen=True)
+class WorkshopPage:
+    items: list[WorkshopResult]
+    page: int
+    pages: int
+    total: int
+
+
+def parse_workshop_page(html: str) -> WorkshopPage:
+    """Read the public Workshop's embedded search data without running page scripts."""
+    match = re.search(r'<script\b[^>]*\bid="valve-ssr-data"[^>]*>(.*?)</script>', html, re.S)
+    if match:
+        try:
+            context = json.loads(match[1])["renderContext"]
+            queries = json.loads(context["queryData"])["queries"]
+            data = next(q["state"]["data"] for q in queries
+                        if q["queryKey"][0] == "workshop_browse"
+                        and str(q["queryKey"][1]["appid"]) == WORKSHOP_APP_ID)
+            if data.get("eresult") != 1 or not isinstance(data["results"], list):
+                raise ValueError
+            authors = {}
+            for creator in data.get("creator_player_link_details", []):
+                public = creator.get("public_data", {})
+                authors[str(public.get("steamid"))] = str(public.get("persona_name") or "")
+            items = []
+            for row in data["results"]:
+                wid = str(row.get("publishedfileid", ""))
+                if (not re.fullmatch(r"[0-9]{5,12}", wid) or row.get("banned")
+                        or str(row.get("consumer_appid")) != WORKSHOP_APP_ID):
+                    continue
+                items.append(WorkshopResult(
+                    wid, str(row.get("title") or wid), authors.get(str(row.get("creator")), ""),
+                    str(row.get("preview_url") or ""), str(row.get("short_description") or ""),
+                    tuple(str(t["tag"]) for t in row.get("tags", []) if t.get("tag")),
+                    int(row.get("file_size") or 0), int(row.get("subscriptions") or 0),
+                ))
+            return WorkshopPage(items, int(data["current_page"]), int(data["total_pages"]), int(data["total_count"]))
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError, StopIteration):
+            pass
+    raise ValueError("Steam did not return a readable Workshop page. Retry or browse in Steam.")
+
+
+def _steam_get(url: str, limit: int) -> bytes:
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *_args: Any) -> None:
+            return None
+
+    request = Request(url, headers={"User-Agent": "WM-Wallpaper-Engine/1.0"})
+    with build_opener(NoRedirect).open(request, timeout=12) as response:
+        body = response.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError("Steam response exceeded the size limit.")
+    return body
+
+
+def workshop_search(query: str, page: int = 1, sort: str = "textsearch", tag: str = "") -> WorkshopPage:
+    from urllib.parse import urlencode
+
+    if not steam_enabled():
+        raise ValueError("Steam integration is off.")
+    if sort not in dict(WORKSHOP_SORTS) or tag not in WORKSHOP_TAGS or page < 1:
+        raise ValueError("Invalid Workshop filters.")
+    params = {
+        "appid": WORKSHOP_APP_ID, "l": "english", "p": str(page), "searchtext": query.strip(),
+        "browsesort": "trend" if not query.strip() and sort == "textsearch" else sort,
+    }
+    if tag:
+        params["requiredtags[]"] = tag
+    url = "https://steamcommunity.com/workshop/browse/?" + urlencode(params)
+    return parse_workshop_page(_steam_get(url, 5 * 1024 * 1024).decode("utf-8", "replace"))
+
+
+def workshop_preview(url: str) -> bytes:
+    # The preview URL comes from remote metadata. Only fetch Steam-hosted images.
+    if not re.fullmatch(r"https://images\.steamusercontent\.com/ugc/[0-9]+/[a-fA-F0-9]+/?", url):
+        return b""
+    data = _steam_get(url + "?imw=480&imh=270&ima=fit&impolicy=Letterbox", 4 * 1024 * 1024)
+    if not data.startswith((b"GIF8", b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+        return b""
+    return data
 
 
 def parse_workshop_id(text: str) -> str | None:
@@ -1625,7 +1750,8 @@ def start_or_restart_daemon(
     return True, f"Running {primary_item.title if primary_item else 'Wallpaper Engine'} (PID {proc.pid})"
 
 
-def daemon_status() -> dict[str, Any]:
+def daemon_status(monitors: list[MonitorInfo] | None = None,
+                  catalog: list[WallpaperItem] | None = None) -> dict[str, Any]:
     rt = runtime_dir()
     pid_file = rt / "wallpaperengine.pid.json"
     running_pid: int | None = None
@@ -1643,8 +1769,10 @@ def daemon_status() -> dict[str, Any]:
             running_pid = pids[0]
 
     state = load_state()
-    monitors = get_monitors()
-    catalog = scan_wallpapers(state.get("extra_dirs"))
+    if monitors is None:
+        monitors = get_monitors()
+    if catalog is None:
+        catalog = scan_wallpapers(state.get("extra_dirs"))
     by_key = {w.key: w for w in catalog}
     mode, per_mon, span_item = active_plan(state, monitors, by_key)
 
@@ -1942,8 +2070,12 @@ def preview_in_window(item: WallpaperItem, state: dict[str, Any] | None = None) 
     binary = shutil.which("linux-wallpaperengine") or "/usr/bin/linux-wallpaperengine"
     cmd = [binary, "--window", "0x0x1280x720", "--fps", str(int(st.get("fps", 60)))]
     assets = find_assets_dir()
-    if assets:
-        cmd += ["--assets-dir", str(assets)]
+    if assets is None:
+        if item.wp_type != "video":
+            raise ValueError("Previewing this wallpaper requires Wallpaper Engine’s Steam assets.")
+        ASSETS_STUB_DIR.mkdir(parents=True, exist_ok=True)
+        assets = ASSETS_STUB_DIR
+    cmd += ["--assets-dir", str(assets)]
     if st.get("silent"):
         cmd.append("--silent")
     else:
@@ -2123,14 +2255,29 @@ def run_quick_menu() -> int:
 # GTK4 Visual Launcher
 # ---------------------------------------------------------------------------
 
-def read_palette() -> dict[str, str]:
-    return {
-        "background": "#15131a",
-        "foreground": "#ece7f0",
-        "color0": "#1f1c26",
-        "color5": "#b9413e",
-        "color8": "#5e5869",
-    }
+SOURCES = (("", "All sources"), ("local", "My videos"), ("workshop", "Workshop"),
+           ("presets", "Presets"), ("myprojects", "My projects"), ("custom", "Custom"))
+KINDS = (("", "All types"), ("scene", "Scenes"), ("video", "Videos"), ("web", "Web"),
+         ("application", "Applications"), ("audio", "Audio reactive"))
+SOURCE_NAMES = dict(SOURCES)
+
+
+def matches_wallpaper(item: WallpaperItem, source: str, kind: str, favorites_only: bool,
+                      favorites: set[str], query: str) -> bool:
+    if source and item.source != source:
+        return False
+    if favorites_only and item.key not in favorites:
+        return False
+    if kind == "audio":
+        if not item.audio_reactive:
+            return False
+    elif kind and item.wp_type != kind:
+        return False
+    terms = query.casefold().split()
+    if not terms:
+        return True
+    text = " ".join([item.title, item.workshop_id, item.wp_type, item.source, *item.tags]).casefold()
+    return all(term in text for term in terms)
 
 
 def toggle_existing_gui() -> bool:
@@ -2180,526 +2327,756 @@ def launch_gui(toggle: bool = False) -> int:
         mode=0o600,
     )
 
+    def texture_from_pixbuf(pix: GdkPixbuf.Pixbuf) -> Gdk.Texture:
+        fmt = Gdk.MemoryFormat.R8G8B8A8 if pix.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+        return Gdk.MemoryTexture.new(pix.get_width(), pix.get_height(), fmt,
+                                     pix.read_pixel_bytes(), pix.get_rowstride())
+
+    class Cover(Gtk.Picture):
+        """Keep a 16:9 frame independent of the source image's natural size."""
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(content_fit=Gtk.ContentFit.COVER, can_shrink=True, **kwargs)
+
+        def do_get_request_mode(self) -> Gtk.SizeRequestMode:
+            return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+        def do_measure(self, orientation: Gtk.Orientation, size: int) -> tuple[int, int, int, int]:
+            if orientation == Gtk.Orientation.HORIZONTAL:
+                return 128, 222, -1, -1
+            height = round((size if size > 0 else 222) * 9 / 16)
+            return height, height, -1, -1
+
     class LauncherWindow(Gtk.ApplicationWindow):
         def __init__(self, app: Gtk.Application) -> None:
             super().__init__(
                 application=app,
                 title="WM Wallpaper Engine",
-                default_width=1220,
-                default_height=780,
+                icon_name=APP_NAME,
+                resizable=False,
             )
             self.state_data = load_state()
             self.monitors = get_monitors()
+            focused = next((m for m in self.monitors if m.active), self.monitors[0])
+            scale = focused.scale if focused.scale > 0 else 1.0
+            self.set_default_size(
+                min(1220, round(focused.width / scale * 0.9)),
+                min(808, round(focused.height / scale * 0.9)),
+            )
+            self.connect("map", self._on_map)
             self.catalog: list[WallpaperItem] = []
             self.selected_item: WallpaperItem | None = None
-            self.active_filter = "all"
-            self.search_text = ""
+            self.visible_keys: set[str] = set()
+            self.favorites: set[str] = set()
+            self.feedback_timer = 0
+            self.thumb_generation = 0
+            self.displayed_assignments: dict[str, str] | None = None
             self.card_widgets: dict[str, Gtk.FlowBoxChild] = {}
             self.card_pictures: dict[str, Gtk.Picture] = {}
             self.card_badges: dict[str, Gtk.Label] = {}
-            self.card_fav_labels: dict[str, Gtk.Label] = {}
+            self.card_stars: dict[str, Gtk.Image] = {}
             self.anim_timer_id: int = 0
             self.anim_iter: Any = None
             self.updating_controls = False
 
-            # Target choices: focused / individual monitors / All (Clone) / Span
-            self.target_options: list[tuple[str, str]] = []
-            foc = focused_monitor_name(self.monitors)
-            for m in self.monitors:
-                tag = " · Focused" if m.name == foc else ""
-                self.target_options.append((m.name, f"{m.name} ({m.width}×{m.height}{tag})"))
-            if len(self.monitors) > 1:
-                self.target_options.append(("all", "All Monitors (Clone)"))
-                span_names = " + ".join(m.name for m in self.monitors)
-                self.target_options.append(("span", f"Span Monitors ({span_names})"))
-
-            default_target_idx = 0
-            if self.state_data.get("mode") == "span" and len(self.monitors) > 1:
-                default_target_idx = len(self.target_options) - 1
-            elif self.state_data.get("mode") == "clone" and len(self.monitors) > 1:
-                default_target_idx = len(self.target_options) - 2
-            else:
-                for i, (code, _) in enumerate(self.target_options):
-                    if code == foc:
-                        default_target_idx = i
-                        break
-
             self._apply_css()
-            self._build_ui(default_target_idx)
+            self._build_ui()
+            self._set_targets()
             self._bind_keys()
             self.connect("close-request", self._on_close)
 
             self.reload_catalog()
-            self.refresh_status_banner()
-            GLib.timeout_add_seconds(3, self._periodic_status_tick)
+            self.status_timer = GLib.timeout_add_seconds(3, self._periodic_status_tick)
+
+        def _on_map(self, *_args: Any) -> None:
+            # MangoWM floats fixed-size windows at map time. Release the size
+            # constraint after the first frame so users can still resize it.
+            if self.get_resizable():
+                return
+
+            def allow_resize(clock: Gdk.FrameClock) -> None:
+                clock.disconnect(handler)
+                self.set_resizable(True)
+
+            handler = self.get_frame_clock().connect("after-paint", allow_resize)
 
         def _apply_css(self) -> None:
-            colors = read_palette()
-            bg = colors.get("background", "#15131a")
-            fg = colors.get("foreground", "#ece7f0")
-            accent = colors.get("color5", "#b9413e")
-            css = f"""
-            window, window.background {{
-                background-color: {bg};
-                background-image: none;
-                color: {fg};
-            }}
-            headerbar {{
-                background: alpha({fg}, 0.03);
-                border-bottom: 1px solid alpha({fg}, 0.09);
-                padding: 4px 8px;
-            }}
-            label {{ color: {fg}; }}
-            .dim-label {{ color: alpha({fg}, 0.62); font-size: 12px; }}
-            .mono-badge {{
-                font-family: monospace;
-                font-size: 11px;
-                font-weight: 700;
-                padding: 2px 8px;
-                border-radius: 999px;
-                background: alpha({fg}, 0.09);
-                color: {fg};
-            }}
-            .accent-badge {{
-                font-size: 11px;
-                font-weight: 700;
-                padding: 2px 8px;
-                border-radius: 999px;
-                background: alpha({accent}, 0.28);
-                border: 1px solid alpha({accent}, 0.65);
-                color: {fg};
-            }}
-            .status-running {{
-                font-size: 12px;
-                font-weight: 700;
-                padding: 4px 10px;
-                border-radius: 999px;
-                background: alpha({accent}, 0.24);
-                border: 1px solid alpha({accent}, 0.55);
-            }}
-            .status-stopped {{
-                font-size: 12px;
-                padding: 4px 10px;
-                border-radius: 999px;
-                background: alpha({fg}, 0.06);
-                border: 1px solid alpha({fg}, 0.12);
-                color: alpha({fg}, 0.65);
-            }}
-            button {{
-                border-radius: 10px;
-                padding: 6px 12px;
-                background: alpha({fg}, 0.055);
-                border: 1px solid alpha({fg}, 0.10);
-                background-image: none;
+            self.add_css_class("wmwe")
+            css = """
+            .wmwe, .wmwe .library, .wmwe flowbox {
+                background: #161719;
+                color: #f3f2ef;
+            }
+            .wmwe headerbar, .wmwe .inspector, .wmwe .playback {
+                background: #202124;
+                color: #f3f2ef;
                 box-shadow: none;
-            }}
-            button:hover {{
-                background: alpha({fg}, 0.10);
-            }}
-            button.suggested-action {{
-                background: mix({accent}, {bg}, 0.15);
-                border: 1px solid alpha({fg}, 0.18);
-                color: {fg};
+            }
+            .wmwe headerbar { padding: 7px 12px; border-bottom: 1px solid #343538; }
+            .wmwe .inspector { border-left: 1px solid #343538; }
+            .wmwe .playback { padding: 7px 16px; border-top: 1px solid #343538; }
+            .wmwe label, .wmwe image, .wmwe text {
+                color: inherit;
+                text-shadow: none;
+                -gtk-icon-shadow: none;
+            }
+            .wmwe .brand { font-size: 15px; font-weight: 700; }
+            .wmwe .heading { font-size: 20px; font-weight: 700; }
+            .wmwe .section-heading { font-weight: 700; font-size: 14px; }
+            .wmwe .dim-label { color: #abaeb5; opacity: 1; font-size: 12px; }
+            .wmwe .count { color: #a4a6ac; font-size: 14px; }
+            .wmwe separator { background: #393b40; min-height: 1px; min-width: 1px; }
+            .wmwe button, .wmwe entry, .wmwe searchentry, .wmwe spinbutton {
+                background: #303136;
+                color: #eeedef;
+                border: 1px solid #404146;
+                border-radius: 6px;
+                min-height: 32px;
+                padding: 0 10px;
+                box-shadow: none;
+                text-shadow: none;
+                transition: background-color 100ms ease;
+            }
+            .wmwe searchentry, .wmwe entry { background: #17181b; }
+            .wmwe placeholder { color: #a2a5ab; }
+            .wmwe searchentry:focus-within, .wmwe entry:focus-within { border-color: #ffbb77; }
+            .wmwe button.image-button { min-width: 32px; padding: 0; }
+            .wmwe button.flat, .wmwe windowcontrols button, .wmwe spinbutton button {
+                border-color: transparent;
+                background: transparent;
+                color: #c5c7cd;
+            }
+            .wmwe windowcontrols button { min-width: 28px; padding: 0; }
+            .wmwe button:hover, .wmwe button.flat:hover { background: #404146; color: white; }
+            .wmwe button:active { background: #4a4b51; }
+            .wmwe button:disabled { opacity: 0.45; }
+            .wmwe button:focus-visible, .wmwe flowboxchild:focus-visible {
+                outline: 2px solid #ffd1a1;
+                outline-offset: 1px;
+            }
+            .wmwe button.suggested-action {
+                background: #ffbb77;
+                color: #24180e;
+                border-color: transparent;
                 font-weight: 700;
-            }}
-            button.suggested-action:hover {{
-                background: {accent};
-            }}
-            button.destructive-action {{
-                background: alpha(#e05a5a, 0.20);
-                border: 1px solid alpha(#e05a5a, 0.45);
-                color: {fg};
-            }}
-            button.chip {{
-                border-radius: 999px;
-                padding: 4px 12px;
-                font-size: 12px;
-            }}
-            button.chip:checked {{
-                background: alpha({accent}, 0.30);
-                border-color: {accent};
-                font-weight: 700;
-            }}
-            entry, searchentry, spinbutton, dropdown > button {{
-                border-radius: 10px;
-                background: alpha({fg}, 0.05);
-                border: 1px solid alpha({fg}, 0.12);
-                color: {fg};
-            }}
-            .monitor-strip {{
-                background: alpha({fg}, 0.035);
-                border-bottom: 1px solid alpha({fg}, 0.08);
-                padding: 8px 16px;
-            }}
-            .monitor-pill {{
-                background: alpha({fg}, 0.05);
-                border: 1px solid alpha({fg}, 0.10);
-                border-radius: 10px;
-                padding: 4px 10px;
-            }}
-            .sidebar {{
-                background: alpha({fg}, 0.028);
-                border-left: 1px solid alpha({fg}, 0.09);
-            }}
-            .card-panel {{
-                background: alpha({fg}, 0.045);
-                border: 1px solid alpha({fg}, 0.09);
-                border-radius: 14px;
-                padding: 12px;
-            }}
-            flowboxchild {{
-                border-radius: 14px;
-                padding: 4px;
-                outline: none;
-            }}
-            flowboxchild:selected .wp-card {{
-                border: 2px solid {accent};
-                background: alpha({accent}, 0.16);
-            }}
-            .wp-card {{
-                background: alpha({fg}, 0.045);
-                border: 1px solid alpha({fg}, 0.09);
-                border-radius: 13px;
-                padding: 8px;
-            }}
-            .wp-card:hover {{
-                background: alpha({fg}, 0.08);
-                border-color: alpha({fg}, 0.22);
-            }}
-            .thumb-frame {{
-                border-radius: 9px;
-                background: alpha({fg}, 0.06);
-            }}
-            .wp-title {{
-                font-weight: 700;
-                font-size: 13px;
-            }}
-            .section-heading {{
-                font-weight: 700;
-                font-size: 14px;
-            }}
-            scale highlight {{
-                background: {accent};
-            }}
-            switch:checked {{
-                background: {accent};
-            }}
-            stackswitcher button:checked {{
-                background: alpha({accent}, 0.28);
-                border-color: {accent};
-                font-weight: 700;
-            }}
+                min-height: 36px;
+            }
+            .wmwe button.suggested-action:hover { background: #ffcd98; }
+            .wmwe button.favorite:checked, .wmwe .star, .wmwe .muted { color: #ffbb77; }
+            .wmwe button.favorite:checked { background: #483627; }
+            .wmwe button.stop:hover { color: #ffa39a; background: #493030; }
+            .wmwe .running { color: #94d6b2; }
+            .wmwe .tabs { border-bottom: 1px solid #393b40; }
+            .wmwe .tabs button {
+                color: #b1b3b9;
+                font-weight: 600;
+                padding: 0 8px;
+                border: none;
+                border-radius: 0;
+                background: transparent;
+                min-height: 51px;
+            }
+            .wmwe .tabs button:hover { color: #ffffff; background: #292a2e; }
+            .wmwe .tabs button:checked { color: #ffbb77; box-shadow: inset 0 -2px #ffbb77; }
+            .wmwe .tabs button:focus-visible { outline-offset: -4px; }
+            .wmwe .card-panel { padding: 0 0 10px; }
+            .wmwe .card-panel + .card-panel { padding-top: 16px; border-top: 1px solid #393b40; }
+            .wmwe flowboxchild, .wmwe flowboxchild:selected {
+                padding: 3px;
+                border: none;
+                border-radius: 8px;
+                background: transparent;
+                color: #efefef;
+                box-shadow: none;
+            }
+            .wmwe .thumb-frame, .wmwe .preview { background: #2c2e32; border-radius: 6px; }
+            .wmwe flowboxchild:hover .thumb-frame { box-shadow: 0 0 0 2px #75777c; }
+            .wmwe flowboxchild:selected .thumb-frame { box-shadow: 0 0 0 2px #ffbb77; }
+            .wmwe flowboxchild:selected .wp-title { color: #ffbb77; }
+            .wmwe .wp-title { font-size: 14px; font-weight: 600; }
+            .wmwe .monitor-label {
+                background: rgba(15, 16, 18, 0.88);
+                color: #ffcf9b;
+                font-size: 11px;
+                font-weight: bold;
+                padding: 3px 6px;
+                border-radius: 4px;
+            }
+            .wmwe scale highlight, .wmwe switch:checked { background: #ffbb77; }
+            .wmwe switch { font-size: 12px; }
+            .wmwe switch image { opacity: 0; }
+            .wmwe switch:checked slider { background: #25201c; }
+            .wmwe popover contents, .wmwe popover listview {
+                background: #292a2e;
+                color: #f3f2ef;
+            }
+            .wmwe popover row:selected { background: #53412f; color: #fff1dd; }
+            .wmwe popover row:hover { background: #404146; }
             """
             provider = Gtk.CssProvider()
-            provider.load_from_data(css.encode("utf-8"))
+            if hasattr(provider, "load_from_string"):
+                provider.load_from_string(css)
+            else:
+                provider.load_from_data(css.encode())
             Gtk.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(),
-                provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_USER + 1,
+                self.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1,
             )
 
-        def _build_ui(self, default_target_idx: int) -> None:
+        @staticmethod
+        def _button(icon: str, hint: str, callback: Any, *, toggle: bool = False) -> Gtk.Button:
+            btn = Gtk.ToggleButton() if toggle else Gtk.Button()
+            btn.set_icon_name(icon + "-symbolic")
+            btn.set_tooltip_text(hint)
+            btn.update_property([Gtk.AccessibleProperty.LABEL], [hint])
+            btn.add_css_class("flat")
+            btn.connect("toggled" if toggle else "clicked", callback)
+            return btn
+
+        @staticmethod
+        def _page(content: Gtk.Widget) -> Gtk.ScrolledWindow:
+            for side in ("top", "bottom", "start", "end"):
+                getattr(content, f"set_margin_{side}")(18)
+            page = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            page.set_child(content)
+            return page
+
+        def _set_targets(self, preferred: str | None = None) -> None:
+            # Target choices: focused / individual monitors / All (Clone) / Span
+            focused = focused_monitor_name(self.monitors)
+            options = []
+            for monitor in self.monitors:
+                tag = " · Focused" if monitor.name == focused else ""
+                label = f"{monitor.name}  ·  {monitor.width}×{monitor.height}{tag}"
+                options.append((monitor.name, label))
+            if len(self.monitors) > 1:
+                options.extend([("all", "All displays (clone)"), ("span", "Span across displays")])
+            if preferred is None:
+                preferred = {"span": "span", "clone": "all"}.get(self.state_data.get("mode"), focused)
+            names = [code for code, _ in options]
+            self.target_options = options
+            self.target_dropdown.set_model(Gtk.StringList.new([label for _, label in options]))
+            self.target_dropdown.set_selected(names.index(preferred if preferred in names else focused))
+            self._update_apply_button_label()
+
+        def _refresh_library(self, *_args: Any) -> None:
+            target = self._current_target_code()
+            self.monitors = get_monitors()
+            self._set_targets(target)
+            self.reload_catalog()
+            if self._in_workshop():
+                self._submit_search()
+
+        def _build_ui(self) -> None:
             header = Gtk.HeaderBar()
             self.set_titlebar(header)
-
-            # Header Left: Status pill + Target Monitor selector + Random
-            left_box = Gtk.Box(spacing=8)
-            self.status_pill = Gtk.Label(label="○ Stopped")
-            self.status_pill.add_css_class("status-stopped")
-            left_box.append(self.status_pill)
-
-            target_lbl = Gtk.Label(label="Target:")
-            target_lbl.add_css_class("dim-label")
-            left_box.append(target_lbl)
-
-            self.target_dropdown = Gtk.DropDown.new_from_strings([lbl for _, lbl in self.target_options])
-            self.target_dropdown.set_selected(default_target_idx)
-            self.target_dropdown.set_tooltip_text("Choose which monitor(s) Apply will target")
-            self.target_dropdown.connect("notify::selected", self._on_target_changed)
-            left_box.append(self.target_dropdown)
-
-            random_btn = Gtk.Button(label="🎲 Random")
-            random_btn.set_tooltip_text("Apply random wallpaper to selected target (Ctrl+R)")
-            random_btn.connect("clicked", self._on_random_clicked)
-            left_box.append(random_btn)
-            header.pack_start(left_box)
+            # Header Left: Status pill + Target Monitor selector + Random moved to their respective controls.
+            try:
+                stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(APP_ICON_SVG.encode()))
+                logo = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, 64, 64, True)
+                header.pack_start(Gtk.Image(paintable=texture_from_pixbuf(logo), pixel_size=30))
+            except GLib.Error:
+                header.pack_start(Gtk.Image(icon_name="image-x-generic-symbolic"))
+            header.pack_start(Gtk.Label(label="WM Wallpaper Engine", css_classes=["brand"]))
 
             # Header Center: Search
-            self.search_entry = Gtk.SearchEntry()
-            self.search_entry.set_placeholder_text("Search title, tag, or Workshop ID… (Ctrl+F)")
-            self.search_entry.set_width_chars(32)
-            self.search_entry.connect("search-changed", self._on_search_changed)
-            header.set_title_widget(self.search_entry)
+            self.search_entry = Gtk.SearchEntry(placeholder_text="Search wallpapers")
+            self.search_entry.set_tooltip_text("Search by title, tag or Workshop ID (Ctrl+F)")
+            self.search_entry.set_width_chars(26)
+            self.search_entry.connect("changed", self._update_results)
+            self.search_entry.connect("activate", self._on_apply_clicked)
+            self.search_stack = Gtk.Stack()
+            self.search_stack.add_named(self.search_entry, "library")
+            self.ws_search_box = Gtk.Box(spacing=6)
+            self.ws_search = Gtk.SearchEntry(placeholder_text="Search Workshop", hexpand=True)
+            self.ws_search.set_width_chars(19)
+            self.ws_search.connect("activate", self._submit_search)
+            self.ws_search_box.append(self.ws_search)
+            submit = Gtk.Button(label="Search")
+            submit.connect("clicked", self._submit_search)
+            self.ws_search_box.append(submit)
+            self.search_stack.add_named(self.ws_search_box, "workshop")
+            header.set_title_widget(self.search_stack)
 
-            # Header Right: Mute + Stop + Refresh
-            right_box = Gtk.Box(spacing=8)
-            self.mute_btn = Gtk.ToggleButton(label="🔇 Muted" if self.state_data.get("silent") else "🔊 Audio")
-            self.mute_btn.set_active(bool(self.state_data.get("silent")))
-            self.mute_btn.set_tooltip_text("Mute / unmute wallpaper sound output (Ctrl+M)")
-            self.mute_btn.connect("toggled", self._on_quick_mute_toggled)
-            right_box.append(self.mute_btn)
-
-            add_btn = Gtk.Button(label="＋ Video")
-            add_btn.add_css_class("suggested-action")
-            add_btn.set_tooltip_text("Add your own videos as wallpapers (copied into the library)")
+            # Header Right: Mute + Stop + Refresh are split between playback and library actions.
+            add_btn = Gtk.Button(tooltip_text="Copy videos into the library (Ctrl+O)")
+            add_label = Gtk.Box(spacing=6)
+            add_label.append(Gtk.Image(icon_name="list-add-symbolic"))
+            add_label.append(Gtk.Label(label="Add videos"))
+            add_btn.set_child(add_label)
             add_btn.connect("clicked", self._on_add_videos_clicked)
-            right_box.append(add_btn)
-
-            refresh_btn = Gtk.Button(label="↻")
-            refresh_btn.set_tooltip_text("Rescan the library (and Steam, when enabled)")
-            refresh_btn.connect("clicked", lambda *_: self.reload_catalog())
-            right_box.append(refresh_btn)
-
-            self.stop_btn = Gtk.Button(label="⏹ Stop")
-            self.stop_btn.add_css_class("destructive-action")
-            self.stop_btn.set_tooltip_text("Stop Wallpaper Engine on all monitors (Ctrl+S)")
-            self.stop_btn.connect("clicked", self._on_stop_all_clicked)
-            right_box.append(self.stop_btn)
-            header.pack_end(right_box)
+            header.pack_end(add_btn)
+            header.pack_end(self._button("view-refresh", "Refresh library and displays (F5)", self._refresh_library))
 
             # Root layout
-            root_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            self.set_child(root_vbox)
-
-            # Top Monitor Summary + Filter Chips Strip
-            strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            strip.add_css_class("monitor-strip")
-            root_vbox.append(strip)
-
-            self.monitors_row = Gtk.Box(spacing=10)
-            strip.append(self.monitors_row)
-
-            filter_row = Gtk.Box(spacing=6)
-            strip.append(filter_row)
-
-            self.filter_buttons: dict[str, Gtk.ToggleButton] = {}
-            filters = [
-                ("all", "All"),
-                ("favorites", "★ Favorites"),
-                ("local", "My Videos"),
-                ("workshop", "Workshop"),
-                ("presets", "Presets"),
-                ("scene", "Scenes"),
-                ("video", "Videos"),
-                ("audio", "♪ Audio-Reactive"),
-            ]
-            for key, title in filters:
-                btn = Gtk.ToggleButton(label=title)
-                btn.add_css_class("chip")
-                btn.set_active(key == "all")
-                btn.connect("toggled", self._on_filter_toggled, key)
-                filter_row.append(btn)
-                self.filter_buttons[key] = btn
-
-            spacer = Gtk.Box(hexpand=True)
-            filter_row.append(spacer)
-            self.count_label = Gtk.Label(label="")
-            self.count_label.add_css_class("dim-label")
-            filter_row.append(self.count_label)
-
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["library"])
+            self.set_child(root)
             # Main Content Split: Gallery (left) + Inspector Sidebar (right)
-            split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0, vexpand=True)
-            root_vbox.append(split)
+            split = Gtk.Box(vexpand=True)
+            root.append(split)
+            library = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, css_classes=["library"])
+            self.gallery_stack = Gtk.Stack(hexpand=True, hhomogeneous=False, vhomogeneous=False)
+            self.gallery_stack.add_named(library, "library")
+            self.gallery_stack.add_named(self._build_workshop_gallery(), "workshop")
+            split.append(self.gallery_stack)
+
+            # Top Monitor Summary + Filter Chips Strip now uses a separate playback bar and filters.
+            tools = Gtk.Box(spacing=8, margin_start=20, margin_end=20, margin_top=14, margin_bottom=12)
+            library.append(tools)
+            tools.append(Gtk.Label(label="Library", css_classes=["heading"]))
+            self.count_label = Gtk.Label(xalign=0, hexpand=True, css_classes=["count"])
+            tools.append(self.count_label)
+            self.source_filter = Gtk.DropDown.new_from_strings([title for _, title in SOURCES])
+            self.kind_filter = Gtk.DropDown.new_from_strings([title for _, title in KINDS])
+            for dropdown, hint in ((self.source_filter, "Filter by source"), (self.kind_filter, "Filter by type")):
+                dropdown.set_tooltip_text(hint)
+                dropdown.connect("notify::selected", self._update_results)
+                tools.append(dropdown)
+            self.favorites_only = self._button("starred", "Show favorites only", self._update_results, toggle=True)
+            self.favorites_only.add_css_class("favorite")
+            tools.append(self.favorites_only)
+            self.random_btn = self._button("media-playlist-shuffle", "Apply a random result (Ctrl+R)", self._on_random_clicked)
+            tools.append(self.random_btn)
 
             # Gallery Scroll
-            gallery_scroll = Gtk.ScrolledWindow(
-                hscrollbar_policy=Gtk.PolicyType.NEVER,
-                vexpand=True,
-                hexpand=True,
-            )
-            split.append(gallery_scroll)
-
-            self.flowbox = Gtk.FlowBox()
-            self.flowbox.set_valign(Gtk.Align.START)
-            self.flowbox.set_max_children_per_line(6)
-            self.flowbox.set_min_children_per_line(2)
-            self.flowbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
-            self.flowbox.set_homogeneous(True)
-            self.flowbox.set_column_spacing(10)
-            self.flowbox.set_row_spacing(10)
-            for side in ("top", "bottom", "start", "end"):
-                getattr(self.flowbox, f"set_margin_{side}")(14)
+            gallery_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            library.append(gallery_scroll)
+            self.flowbox = self._new_grid()
             self.flowbox.set_filter_func(self._filter_card)
             self.flowbox.connect("selected-children-changed", self._on_selection_changed)
             self.flowbox.connect("child-activated", self._on_card_activated)
             gallery_scroll.set_child(self.flowbox)
+            self.gallery_scroll = gallery_scroll
+
+            self.empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, vexpand=True,
+                                 halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            self.empty.append(Gtk.Image(icon_name="image-x-generic-symbolic", pixel_size=40, css_classes=["dim-label"]))
+            self.empty_title = Gtk.Label(css_classes=["heading"])
+            self.empty_hint = Gtk.Label(css_classes=["dim-label"], wrap=True)
+            self.empty_btn = Gtk.Button(halign=Gtk.Align.CENTER, margin_top=6)
+            self.empty_btn.connect("clicked", self._empty_action)
+            for widget in (self.empty_title, self.empty_hint, self.empty_btn):
+                self.empty.append(widget)
+            library.append(self.empty)
 
             # Right Sidebar (Inspector + Engine Settings)
-            sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            sidebar.set_size_request(380, -1)
-            sidebar.add_css_class("sidebar")
-            for side in ("top", "bottom", "start", "end"):
-                getattr(sidebar, f"set_margin_{side}")(14)
+            sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=364, css_classes=["inspector"])
+            sidebar.set_hexpand(False)
             split.append(sidebar)
-
-            # Preview Card inside Sidebar
-            preview_frame = Gtk.Frame()
-            preview_frame.add_css_class("thumb-frame")
-            preview_frame.set_size_request(348, 196)
-            self.inspector_picture = Gtk.Picture()
-            self.inspector_picture.set_content_fit(Gtk.ContentFit.COVER)
-            self.inspector_picture.set_can_shrink(True)
-            self.inspector_picture.set_size_request(348, 196)
-            preview_frame.set_child(self.inspector_picture)
-            sidebar.append(preview_frame)
-
-            title_row = Gtk.Box(spacing=8)
-            self.inspector_title = Gtk.Label(
-                label="Select a wallpaper",
-                xalign=0,
-                hexpand=True,
-                wrap=True,
-                max_width_chars=32,
-            )
-            self.inspector_title.add_css_class("section-heading")
-            title_row.append(self.inspector_title)
-
-            self.fav_btn = Gtk.ToggleButton(label="☆")
-            self.fav_btn.set_tooltip_text("Toggle favorite")
-            self.fav_btn.connect("toggled", self._on_fav_toggled)
-            title_row.append(self.fav_btn)
-            sidebar.append(title_row)
-
-            self.inspector_meta = Gtk.Label(label="", xalign=0, wrap=True)
-            self.inspector_meta.add_css_class("dim-label")
-            sidebar.append(self.inspector_meta)
-
-            # Primary Action Buttons
-            actions_row = Gtk.Box(spacing=8)
-            self.apply_btn = Gtk.Button(label="Apply Wallpaper")
-            self.apply_btn.add_css_class("suggested-action")
-            self.apply_btn.set_hexpand(True)
-            self.apply_btn.connect("clicked", self._on_apply_clicked)
-            actions_row.append(self.apply_btn)
-
-            self.preview_btn = Gtk.Button(label="Window")
-            self.preview_btn.set_tooltip_text("Preview this wallpaper in a floating window")
-            self.preview_btn.connect("clicked", self._on_window_preview_clicked)
-            actions_row.append(self.preview_btn)
-
-            self.folder_btn = Gtk.Button(label="📂")
-            self.folder_btn.set_tooltip_text("Open wallpaper folder in file manager")
-            self.folder_btn.connect("clicked", self._on_open_folder_clicked)
-            actions_row.append(self.folder_btn)
-
-            self.remove_btn = Gtk.Button(label="🗑")
-            self.remove_btn.set_tooltip_text("Delete this imported video from the library")
-            self.remove_btn.connect("clicked", self._on_remove_clicked)
-            self.remove_btn.set_visible(False)
-            actions_row.append(self.remove_btn)
-            sidebar.append(actions_row)
-
             # StackSwitcher: Wallpaper Properties | Engine Settings | Workshop
-            self.side_stack = Gtk.Stack(
-                transition_type=Gtk.StackTransitionType.CROSSFADE,
-                vexpand=True,
-            )
-            switcher = Gtk.StackSwitcher(stack=self.side_stack, halign=Gtk.Align.FILL)
+            self.side_stack = Gtk.Stack(vexpand=True)
+            switcher = Gtk.StackSwitcher(stack=self.side_stack)
+            switcher.add_css_class("tabs")
             sidebar.append(switcher)
             sidebar.append(self.side_stack)
-
             # Tab 1: Per-Wallpaper Properties
-            props_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
-            self.props_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            self.props_box.set_margin_top(6)
-            self.props_box.set_margin_bottom(8)
-            props_scroll.set_child(self.props_box)
-            self.side_stack.add_titled(props_scroll, "properties", "Properties")
-
+            self.details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            panel.append(self.details)
+            self.shortcuts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            self.shortcuts.append(Gtk.Label(label="Keyboard shortcuts", xalign=0, css_classes=["section-heading"]))
+            for text, key in (("Add videos", "Ctrl+O"), ("Search", "Ctrl+F"), ("Refresh library", "F5"),
+                              ("Apply selection", "Enter"), ("Shuffle", "Ctrl+R"), ("Mute audio", "Ctrl+M"),
+                              ("Stop all displays", "Ctrl+S"), ("Clear search or close", "Esc")):
+                row = Gtk.Box()
+                row.append(Gtk.Label(label=text, xalign=0, hexpand=True))
+                row.append(Gtk.Label(label=key, css_classes=["dim-label"]))
+                self.shortcuts.append(row)
+            panel.append(self.shortcuts)
+            self.details_page = self._page(panel)
+            self.side_stack.add_titled(self.details_page, "properties", "Wallpaper")
             # Tab 2: Global Engine & Desktop Integration Controls
-            engine_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
-            engine_scroll.set_child(self._build_engine_tab())
-            self.side_stack.add_titled(engine_scroll, "engine", "Engine & Theme")
-
+            self.side_stack.add_titled(self._page(self._build_engine_tab()), "engine", "Engine")
             # Tab 3: Steam Workshop downloads
-            ws_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
-            ws_scroll.set_child(self._build_workshop_tab())
-            self.side_stack.add_titled(ws_scroll, "workshop", "Workshop")
+            self.side_stack.add_titled(self._page(self._build_workshop_tab()), "workshop", "Workshop")
+            self.side_stack.connect("notify::visible-child", self._switch_view)
 
-            # Bottom Footer Status Line
-            self.footer_label = Gtk.Label(
-                label="Tip: Double-click or press Enter to apply · Esc to close",
-                xalign=0,
-                ellipsize=Pango.EllipsizeMode.END,
+            # Preview Card inside Sidebar
+            self.inspector_picture = Cover(css_classes=["preview"], overflow=Gtk.Overflow.HIDDEN)
+            self.details.append(self.inspector_picture)
+            title_row = Gtk.Box(spacing=8)
+            self.inspector_title = Gtk.Label(
+                xalign=0, hexpand=True, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                lines=2, ellipsize=Pango.EllipsizeMode.END, max_width_chars=18, css_classes=["heading"],
             )
-            self.footer_label.add_css_class("dim-label")
-            sidebar.append(self.footer_label)
-            self._update_apply_button_label()
+            title_row.append(self.inspector_title)
+            self.fav_btn = self._button("non-starred", "Toggle favorite", self._on_fav_toggled, toggle=True)
+            self.fav_btn.add_css_class("favorite")
+            self.fav_btn.set_valign(Gtk.Align.START)
+            title_row.append(self.fav_btn)
+            self.details.append(title_row)
+            self.inspector_meta = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                            max_width_chars=36, css_classes=["dim-label"])
+            self.details.append(self.inspector_meta)
+
+            target = Gtk.Box(spacing=10, margin_top=6)
+            target.append(Gtk.Image(icon_name="video-display-symbolic"))
+            self.target_dropdown = Gtk.DropDown()
+            self.target_dropdown.set_hexpand(True)
+            self.target_dropdown.set_tooltip_text("Choose the display for Apply and Shuffle")
+            self.target_dropdown.connect("notify::selected", self._on_target_changed)
+            target.append(self.target_dropdown)
+            self.details.append(target)
+            # Primary Action Buttons
+            actions = Gtk.Box(spacing=6)
+            self.apply_btn = Gtk.Button(hexpand=True, css_classes=["suggested-action"])
+            self.apply_btn.connect("clicked", self._on_apply_clicked)
+            actions.append(self.apply_btn)
+            actions.append(self._button("media-playback-start", "Preview in a window", self._on_window_preview_clicked))
+            actions.append(self._button("folder-open", "Open wallpaper folder", self._on_open_folder_clicked))
+            self.remove_btn = self._button("user-trash", "Delete library copy", self._on_remove_clicked)
+            self.remove_btn.add_css_class("stop")
+            actions.append(self.remove_btn)
+            self.details.append(actions)
+            self.details.append(Gtk.Separator(margin_top=6))
+            self.props_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            self.details.append(self.props_box)
+            # Bottom Footer Status Line
+            self.footer_label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=False,
+                                          margin_start=20, margin_end=20, margin_top=8, margin_bottom=8)
+            root.append(self.footer_label)
+            playback = Gtk.Box(spacing=10, css_classes=["playback"])
+            root.append(playback)
+            self.status_label = Gtk.Label()
+            playback.append(self.status_label)
+            self.monitors_row = Gtk.Box(spacing=16, hexpand=True, margin_start=16)
+            playback.append(self.monitors_row)
+            self.mute_btn = self._button("audio-volume-high", "Mute audio (Ctrl+M)", self._on_quick_mute_toggled, toggle=True)
+            playback.append(self.mute_btn)
+            self.stop_btn = self._button("media-playback-stop", "Stop on all displays (Ctrl+S)", self._on_stop_all_clicked)
+            self.stop_btn.add_css_class("stop")
+            playback.append(self.stop_btn)
+
+        def _show_feedback(self, text: str) -> None:
+            label = self.footer_label
+            label.set_text(text)
+            label.set_tooltip_text(text)
+            label.set_visible(True)
+            if self.feedback_timer:
+                GLib.source_remove(self.feedback_timer)
+
+            def hide() -> bool:
+                self.feedback_timer = 0
+                label.set_visible(False)
+                return False
+
+            self.feedback_timer = GLib.timeout_add_seconds(8, hide)
+
+        @staticmethod
+        def _new_grid() -> Gtk.FlowBox:
+            return Gtk.FlowBox(
+                valign=Gtk.Align.START, min_children_per_line=1, max_children_per_line=8,
+                selection_mode=Gtk.SelectionMode.BROWSE, homogeneous=True, activate_on_single_click=False,
+                column_spacing=12, row_spacing=14, margin_top=3, margin_bottom=18, margin_start=17, margin_end=17,
+            )
+
+        def _build_workshop_gallery(self) -> Gtk.Widget:
+            self.ws_generation = 0
+            self.ws_fetch_slots = threading.BoundedSemaphore(4)
+            self.ws_page: WorkshopPage | None = None
+            self.ws_query = ""
+            self.ws_pictures: dict[str, Gtk.Picture] = {}
+            self.ws_selected: WorkshopResult | None = None
+            self.ws_downloading = False
+            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["library"])
+            bar = Gtk.Box(spacing=8, margin_start=20, margin_end=20, margin_top=14, margin_bottom=12)
+            panel.append(bar)
+            bar.append(self._button("go-previous", "Back to library",
+                                    lambda *_: self.side_stack.set_visible_child_name("properties")))
+            bar.append(Gtk.Label(label="Workshop", css_classes=["heading"]))
+            self.ws_count = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                                      css_classes=["count"])
+            bar.append(self.ws_count)
+            self.ws_tag = Gtk.DropDown.new_from_strings(["All tags", *WORKSHOP_TAGS[1:]])
+            self.ws_sort = Gtk.DropDown.new_from_strings([title for _, title in WORKSHOP_SORTS])
+            for widget in (self.ws_tag, self.ws_sort):
+                widget.connect("notify::selected", self._submit_search)
+                bar.append(widget)
+
+            self.ws_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            self.ws_grid = self._new_grid()
+            self.ws_grid.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.ws_grid.connect("selected-children-changed", self._select_result)
+            self.ws_scroll.set_child(self.ws_grid)
+            panel.append(self.ws_scroll)
+            self.ws_message = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, vexpand=True,
+                                      halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            self.ws_spinner = Gtk.Spinner(width_request=24, height_request=24)
+            self.ws_hint = Gtk.Label(wrap=True, max_width_chars=44, justify=Gtk.Justification.CENTER)
+            self.ws_retry = Gtk.Button(label="Retry", halign=Gtk.Align.CENTER)
+            self.ws_retry.connect("clicked", self._submit_search)
+            for child in (self.ws_spinner, self.ws_hint, self.ws_retry):
+                self.ws_message.append(child)
+            panel.append(self.ws_message)
+            self.ws_pager = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER, margin_top=6, margin_bottom=6)
+            self.ws_prev = self._button("go-previous", "Previous page", lambda *_: self._change_page(-1))
+            self.ws_next = self._button("go-next", "Next page", lambda *_: self._change_page(1))
+            self.ws_number = Gtk.Label(css_classes=["dim-label"])
+            for child in (self.ws_prev, self.ws_number, self.ws_next):
+                self.ws_pager.append(child)
+            panel.append(self.ws_pager)
+            return panel
 
         def _build_workshop_tab(self) -> Gtk.Widget:
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            box.set_margin_top(6)
-            box.set_margin_bottom(8)
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            card.add_css_class("card-panel")
-            head_row = Gtk.Box(spacing=10)
-            heading = Gtk.Label(label="Steam Workshop", xalign=0, hexpand=True)
-            heading.add_css_class("section-heading")
-            head_row.append(heading)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            head = Gtk.Box(spacing=10)
+            head.append(Gtk.Label(label="Steam Workshop", xalign=0, hexpand=True, css_classes=["section-heading"]))
             steam_sw = Gtk.Switch(active=steam_enabled(), valign=Gtk.Align.CENTER)
-            steam_sw.set_tooltip_text("Optional: scan Steam libraries and enable Workshop downloads")
+            self.steam_switch = steam_sw
+            steam_sw.set_tooltip_text("Scan Steam libraries and enable online search and downloads")
             steam_sw.connect("state-set", self._on_steam_toggled)
-            head_row.append(steam_sw)
-            card.append(head_row)
+            head.append(steam_sw)
+            box.append(head)
 
-            has_steamcmd = shutil.which("steamcmd") is not None
-            hint = Gtk.Label(
-                xalign=0,
-                wrap=True,
-                label=(
-                    "Paste a Workshop link or ID and press Enter to download it with steamcmd."
-                    if has_steamcmd
-                    else "steamcmd is not installed: Download opens the item in Steam. Click Subscribe "
-                    "there and it shows up here on its own."
-                ),
-            )
-            hint.add_css_class("dim-label")
-            card.append(hint)
+            self.ws_details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, visible=False)
+            self.ws_preview = Cover(css_classes=["preview"], overflow=Gtk.Overflow.HIDDEN)
+            self.ws_title = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                      lines=2, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"])
+            self.ws_author = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+            self.ws_meta = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["dim-label"])
+            for child in (self.ws_preview, self.ws_title, self.ws_author, self.ws_meta):
+                self.ws_details.append(child)
+            box.append(self.ws_details)
 
-            self.ws_entry = Gtk.Entry(placeholder_text="Workshop URL or ID (…/filedetails/?id=…)")
+            self.ws_entry = Gtk.Entry(placeholder_text="Workshop link or ID")
+            self.ws_entry.set_tooltip_text("Selected Workshop ID. Paste another link or ID to open it directly.")
             self.ws_entry.connect("activate", self._on_workshop_download)
-            card.append(self.ws_entry)
-
-            self.ws_user_entry = Gtk.Entry(placeholder_text="Steam username (owns Wallpaper Engine)")
+            self.ws_entry.connect("changed", self._sync_download_action)
+            box.append(self.ws_entry)
+            self.ws_user_entry = Gtk.Entry(placeholder_text="Steam username for steamcmd")
             self.ws_user_entry.set_text(str(self.state_data.get("steam_user") or ""))
-            self.ws_user_entry.set_visible(has_steamcmd)
-            card.append(self.ws_user_entry)
-
-            btn_row = Gtk.Box(spacing=8, homogeneous=True)
-            self.ws_dl_btn = Gtk.Button(label="⬇ Download")
-            self.ws_dl_btn.add_css_class("suggested-action")
+            box.append(self.ws_user_entry)
+            actions = Gtk.Box(spacing=8)
+            self.ws_dl_btn = Gtk.Button(hexpand=True, css_classes=["suggested-action"])
             self.ws_dl_btn.connect("clicked", self._on_workshop_download)
-            btn_row.append(self.ws_dl_btn)
-            browse_btn = Gtk.Button(label="🌐 Browse Workshop")
-            browse_btn.set_tooltip_text("Open the Wallpaper Engine Workshop in Steam")
-            browse_btn.connect("clicked", lambda *_: open_in_steam(WORKSHOP_BROWSE_URI))
-            btn_row.append(browse_btn)
-            card.append(btn_row)
-
-            self.ws_status = Gtk.Label(xalign=0, wrap=True)
-            self.ws_status.add_css_class("dim-label")
-            card.append(self.ws_status)
-            box.append(card)
-
-            self.ws_controls = [self.ws_entry, self.ws_user_entry, btn_row, hint]
+            actions.append(self.ws_dl_btn)
+            self.ws_browse = Gtk.Button(label="Browse in Steam")
+            self.ws_browse.connect("clicked", self._open_workshop)
+            actions.append(self.ws_browse)
+            box.append(actions)
+            self.ws_status = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                       css_classes=["dim-label"])
+            self.ws_status.connect("notify::label", lambda label, _: label.set_visible(bool(label.get_text())))
+            self.ws_status.set_visible(False)
+            box.append(self.ws_status)
+            self.ws_description = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                            max_width_chars=36, selectable=True, css_classes=["dim-label"])
+            box.append(self.ws_description)
+            self.ws_controls = [self.ws_entry, self.ws_user_entry, actions, self.ws_search_box,
+                                self.ws_sort, self.ws_tag]
             self._sync_steam_controls()
             return box
 
+        def _in_workshop(self) -> bool:
+            return self.side_stack.get_visible_child_name() == "workshop"
+
+        def _switch_view(self, *_args: Any) -> None:
+            online = self._in_workshop()
+            self.gallery_stack.set_visible_child_name("workshop" if online else "library")
+            self.search_stack.set_visible_child_name("workshop" if online else "library")
+            self._sync_preview()
+            if online and steam_enabled():
+                self.ws_search.grab_focus()
+                if self.ws_page is None:
+                    self._submit_search()
+                else:
+                    self._load_workshop_previews()
+            else:
+                self.ws_generation += 1
+
         def _sync_steam_controls(self) -> None:
-            on = steam_enabled()
-            for w in self.ws_controls:
-                w.set_sensitive(on)
-            if not on:
-                self.ws_status.set_text("Steam integration is off: only your own videos are listed.")
-            elif not (steam_roots() or shutil.which("steamcmd") or shutil.which("steam")):
-                self.ws_status.set_text("Steam was not found on this PC. Your own videos work without it.")
+            enabled = steam_enabled()
+            for widget in self.ws_controls:
+                widget.set_sensitive(enabled)
+            self._sync_download_action()
+            if not enabled:
+                self.ws_generation += 1
+                self._reset_workshop("Turn on Steam Workshop to search online.")
+                self.ws_status.set_text("Steam integration is off. Local videos still work.")
             else:
                 self.ws_status.set_text("")
+                if self._in_workshop():
+                    self._submit_search()
+
+        def _open_workshop(self, *_args: Any) -> None:
+            wid = parse_workshop_id(self.ws_entry.get_text())
+            uri = f"steam://url/CommunityFilePage/{wid}" if wid else WORKSHOP_BROWSE_URI
+            if not open_in_steam(uri):
+                self.ws_status.set_text("Steam could not be opened.")
+
+        def _sync_download_action(self, *_args: Any) -> None:
+            wid = parse_workshop_id(self.ws_entry.get_text())
+            installed = wid in self.card_widgets
+            has_cmd = bool(shutil.which("steamcmd"))
+            label = "Show in library" if installed else ("Download" if has_cmd else "Subscribe in Steam")
+            self.ws_dl_btn.set_label(label)
+            self.ws_dl_btn.set_sensitive(bool(wid) and not self.ws_downloading)
+            self.ws_browse.set_visible(has_cmd or installed or not wid)
+            self.ws_browse.set_label("Open in Steam" if wid else "Browse in Steam")
+            self.ws_user_entry.set_visible(has_cmd and not installed)
+            if self.ws_selected and wid != self.ws_selected.wid:
+                self.ws_selected = None
+                self.ws_grid.unselect_all()
+                self.ws_details.set_visible(False)
+                self.ws_description.set_text("")
+
+        def _reset_workshop(self, message: str, *, busy: bool = False, retry: bool = False) -> None:
+            self.ws_page = None
+            self.ws_count.set_text("")
+            self.ws_grid.unselect_all()
+            while child := self.ws_grid.get_first_child():
+                self.ws_grid.remove(child)
+            self.ws_pictures.clear()
+            if self.ws_selected:
+                self.ws_entry.set_text("")
+            self.ws_selected = None
+            self.ws_preview.set_paintable(None)
+            self.ws_details.set_visible(False)
+            self.ws_description.set_text("")
+            self.ws_scroll.set_visible(False)
+            self.ws_pager.set_visible(False)
+            self.ws_message.set_visible(True)
+            self.ws_hint.set_text(message)
+            self.ws_spinner.set_visible(busy)
+            self.ws_spinner.set_spinning(busy)
+            self.ws_retry.set_visible(retry)
+
+        def _submit_search(self, *_args: Any) -> None:
+            self._search_workshop(self.ws_search.get_text().strip(), 1)
+
+        def _change_page(self, delta: int) -> None:
+            if self.ws_page:
+                self._search_workshop(self.ws_query, self.ws_page.page + delta)
+
+        def _search_workshop(self, query: str, page: int) -> None:
+            if not self._in_workshop() or not steam_enabled():
+                return
+            self.ws_generation += 1
+            generation = self.ws_generation
+            self.ws_query = query
+            sort = WORKSHOP_SORTS[self.ws_sort.get_selected()][0]
+            tag = WORKSHOP_TAGS[self.ws_tag.get_selected()]
+            self._reset_workshop("Searching the Workshop…", busy=True)
+            if not self.ws_downloading:
+                self.ws_status.set_text("")
+
+            def work() -> None:
+                try:
+                    result = workshop_search(query, page, sort, tag)
+                except (OSError, ValueError, HTTPException) as exc:
+                    GLib.idle_add(self._show_results, generation, None, str(exc))
+                else:
+                    GLib.idle_add(self._show_results, generation, result, "")
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _show_results(self, generation: int, result: WorkshopPage | None, error: str) -> bool:
+            if generation != self.ws_generation:
+                return False
+            if result is None:
+                self._reset_workshop(f"Workshop search failed. {error}", retry=True)
+                return False
+            if not result.items:
+                self._reset_workshop("No wallpapers found. Try another search or tag.")
+                self.ws_page = result
+                return False
+            self.ws_spinner.stop()
+            self.ws_message.set_visible(False)
+            self.ws_scroll.set_visible(True)
+            self.ws_page = result
+            self.ws_count.set_text(f"{result.total:,}")
+            self.ws_number.set_text(f"Page {result.page} of {result.pages:,}")
+            self.ws_pager.set_visible(result.pages > 1)
+            self.ws_prev.set_sensitive(result.page > 1)
+            self.ws_next.set_sensitive(result.page < result.pages)
+            for item in result.items:
+                child = Gtk.FlowBoxChild()
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                frame = Gtk.Overlay(css_classes=["thumb-frame"], overflow=Gtk.Overflow.HIDDEN)
+                pic = Cover()
+                frame.set_child(pic)
+                self.ws_pictures[item.wid] = pic
+                if item.wid in self.card_widgets:
+                    frame.add_overlay(Gtk.Label(label="In library", css_classes=["monitor-label"],
+                                                halign=Gtk.Align.START, valign=Gtk.Align.START,
+                                                margin_start=8, margin_top=8))
+                card.append(frame)
+                card.append(Gtk.Label(label=item.title, tooltip_text=item.title, xalign=0, margin_top=5,
+                                      max_width_chars=16, ellipsize=Pango.EllipsizeMode.END, css_classes=["wp-title"]))
+                card.append(Gtk.Label(label=item.summary, xalign=0, max_width_chars=20,
+                                      ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label"]))
+                child.set_child(card)
+                self.ws_grid.append(child)
+            self.ws_scroll.get_vadjustment().set_value(0)
+            # A pasted ID must win over results arriving in the background.
+            if not self.ws_entry.get_text().strip():
+                self.ws_grid.select_child(self.ws_grid.get_child_at_index(0))
+            self._load_workshop_previews()
+            return False
+
+        def _select_result(self, grid: Gtk.FlowBox) -> None:
+            selected = grid.get_selected_children()
+            if not self.ws_page:
+                return
+            if not selected:
+                if self.ws_selected:
+                    self.ws_entry.set_text("")
+                return
+            item = self.ws_page.items[selected[0].get_index()]
+            # Gtk.Entry emits "changed" as it deletes and inserts text.
+            self.ws_selected = None
+            self.ws_entry.set_text(item.wid)
+            self.ws_selected = item
+            self.ws_preview.set_paintable(self.ws_pictures[item.wid].get_paintable())
+            self.ws_title.set_text(item.title)
+            self.ws_title.set_tooltip_text(item.title)
+            self.ws_author.set_text(item.creator)
+            self.ws_meta.set_text(f"{item.summary}\n{item.subscribers:,} subscribers")
+            self.ws_description.set_text(item.description)
+            self.ws_details.set_visible(True)
+            tab = self.side_stack.get_visible_child()
+            if isinstance(tab, Gtk.ScrolledWindow):
+                tab.get_vadjustment().set_value(0)
+            if not self.ws_downloading:
+                self.ws_status.set_text("")
+
+        def _load_workshop_previews(self) -> None:
+            if not self.ws_page:
+                return
+            generation = self.ws_generation
+            pending = [item for item in self.ws_page.items if not self.ws_pictures[item.wid].get_paintable()]
+
+            def load(items: list[WorkshopResult]) -> None:
+                for item in items:
+                    if generation != self.ws_generation:
+                        return
+                    try:
+                        with self.ws_fetch_slots:
+                            if generation != self.ws_generation:
+                                return
+                            raw = workshop_preview(item.preview)
+                        if not raw:
+                            continue
+                        stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(raw))
+                        pix = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, 480, 270, True)
+                    except (OSError, ValueError, HTTPException, GLib.Error):
+                        continue
+                    GLib.idle_add(self._set_workshop_preview, generation, item.wid, pix)
+
+            for i in range(min(4, len(pending))):
+                threading.Thread(target=load, args=(pending[i::4],), daemon=True).start()
+
+        def _set_workshop_preview(self, generation: int, wid: str, pix: GdkPixbuf.Pixbuf) -> bool:
+            if generation == self.ws_generation:
+                texture = texture_from_pixbuf(pix)
+                self.ws_pictures[wid].set_paintable(texture)
+                if self.ws_selected and self.ws_selected.wid == wid:
+                    self.ws_preview.set_paintable(texture)
+            return False
 
         def _on_steam_toggled(self, _sw: Gtk.Switch, active: bool) -> bool:
             st = load_state()
-            st["steam_integration"] = bool(active)
-            save_state(st)
+            if st["steam_integration"] != active:
+                st["steam_integration"] = bool(active)
+                save_state(st)
             self.state_data["steam_integration"] = bool(active)
             self._sync_steam_controls()
             self.reload_catalog()
@@ -2729,7 +3106,7 @@ def launch_gui(toggle: bool = False) -> int:
             dialog.open_multiple(self, None, on_done)
 
         def _import_paths(self, paths: list[Path]) -> None:
-            self.footer_label.set_text(f"Importing {len(paths)} video(s)…")
+            self._show_feedback("Importing video…" if len(paths) == 1 else f"Importing {len(paths)} videos…")
 
             def work() -> tuple[list[WallpaperItem], list[str]]:
                 done_items: list[WallpaperItem] = []
@@ -2742,13 +3119,16 @@ def launch_gui(toggle: bool = False) -> int:
                 return done_items, errors
 
             def done(items: list[WallpaperItem], errors: list[str]) -> bool:
-                self.reload_catalog()
-                if items and items[-1].key in self.card_widgets:
-                    self.flowbox.select_child(self.card_widgets[items[-1].key])
-                msg = f"Added {len(items)} video(s)."
+                if items:
+                    self._clear_filters()
+                    self.reload_catalog(preferred=items[-1].key)
+                    self.side_stack.set_visible_child_name("properties")
+                    if child := self.card_widgets.get(items[-1].key):
+                        child.grab_focus()
+                msg = "Added 1 video." if len(items) == 1 else f"Added {len(items)} videos."
                 if errors:
                     msg += " Failed: " + "; ".join(errors)
-                self.footer_label.set_text(msg)
+                self._show_feedback(msg)
                 return False
 
             threading.Thread(target=lambda: GLib.idle_add(done, *work()), daemon=True).start()
@@ -2772,14 +3152,15 @@ def launch_gui(toggle: bool = False) -> int:
                 except GLib.Error:
                     return
                 ok, msg = remove_local_item(item)
-                self.footer_label.set_text(msg)
+                self._show_feedback(msg)
                 if ok:
                     self.reload_catalog()
-                    self.refresh_status_banner()
 
             alert.choose(self, None, on_choice)
 
         def _on_workshop_download(self, *_args: Any) -> None:
+            if not steam_enabled() or self.ws_downloading:
+                return
             wid = parse_workshop_id(self.ws_entry.get_text())
             if wid is None:
                 self.ws_status.set_text("Paste a Workshop URL (…?id=123456) or a numeric ID.")
@@ -2793,11 +3174,17 @@ def launch_gui(toggle: bool = False) -> int:
                 st["steam_user"] = user
                 save_state(st)
                 self.state_data["steam_user"] = user
-            self.ws_dl_btn.set_sensitive(False)
-            self.ws_status.set_text(f"Downloading {wid}… (videos can take a while)")
+            if not self.ws_dl_btn.get_sensitive():
+                return
+            self.ws_downloading = True
+            self._sync_download_action()
+            self.ws_status.set_text(f"Downloading {wid}…" if shutil.which("steamcmd") else "Opening Steam…")
 
             def done(ok: bool, msg: str) -> bool:
-                self.ws_dl_btn.set_sensitive(True)
+                self.ws_downloading = False
+                self._sync_download_action()
+                if not steam_enabled():
+                    return False
                 self.ws_status.set_text(msg)
                 if ok:
                     self._show_workshop_item(wid, msg)
@@ -2815,6 +3202,8 @@ def launch_gui(toggle: bool = False) -> int:
             deadline = time.monotonic() + 900
 
             def poll() -> bool:
+                if not steam_enabled():
+                    return False
                 if workshop_item_dir(wid):
                     self._show_workshop_item(wid, f"Steam finished downloading {wid}.")
                     return False
@@ -2826,12 +3215,13 @@ def launch_gui(toggle: bool = False) -> int:
             GLib.timeout_add_seconds(3, poll)
 
         def _show_workshop_item(self, wid: str, msg: str) -> None:
-            self.reload_catalog()
+            self._clear_filters()
+            self.reload_catalog(preferred=wid)
             self.ws_status.set_text(msg)
-            self.footer_label.set_text(msg)
+            self._show_feedback(msg)
             child = self.card_widgets.get(wid)
             if child is not None:
-                self.flowbox.select_child(child)
+                self.side_stack.set_visible_child_name("properties")
                 child.grab_focus()
 
         def _build_engine_tab(self) -> Gtk.Widget:
@@ -2849,12 +3239,14 @@ def launch_gui(toggle: bool = False) -> int:
                 return card
 
             def add_row(parent: Gtk.Box, label_text: str, control: Gtk.Widget, subtitle: str = "") -> None:
-                row = Gtk.Box(spacing=10)
+                stacked = isinstance(control, Gtk.DropDown)
+                row = Gtk.Box(spacing=5 if stacked else 10, orientation=(
+                    Gtk.Orientation.VERTICAL if stacked else Gtk.Orientation.HORIZONTAL))
                 text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
-                l1 = Gtk.Label(label=label_text, xalign=0)
+                l1 = Gtk.Label(label=label_text, xalign=0, wrap=True)
                 text_col.append(l1)
                 if subtitle:
-                    l2 = Gtk.Label(label=subtitle, xalign=0, wrap=True)
+                    l2 = Gtk.Label(label=subtitle, xalign=0, wrap=True, max_width_chars=30)
                     l2.add_css_class("dim-label")
                     text_col.append(l2)
                 row.append(text_col)
@@ -2863,21 +3255,21 @@ def launch_gui(toggle: bool = False) -> int:
                 parent.append(row)
 
             # Card 0: RAM & Resource Optimization
-            ram_card = make_card("RAM Optimization")
+            ram_card = make_card("Memory")
 
             mem_sw = Gtk.Switch(active=bool(self.state_data.get("memory_saver", True)))
             mem_sw.connect("state-set", lambda _w, s: self._switch_setting("memory_saver", s))
             add_row(
                 ram_card,
-                "Active RAM Optimizer",
+                "Memory saver",
                 mem_sw,
-                "Evicts cold libcef/LLVM pages, caps glibc arenas & strips idle audio (~45% less RAM)",
+                "Release unused memory and skip idle audio processing.",
             )
 
             unload_modes = [
-                ("off", "Off (Always Loaded)"),
-                ("fullscreen", "Fullscreen / Maximized (0 MB)"),
-                ("tiled", "Any Tiled Window (0 MB while working)"),
+                ("off", "Off"),
+                ("fullscreen", "Fullscreen or maximized"),
+                ("tiled", "Any tiled window"),
             ]
             ul_dd = Gtk.DropDown.new_from_strings([lbl for _, lbl in unload_modes])
             cur_ul = self.state_data.get("auto_unload", "off")
@@ -2890,9 +3282,9 @@ def launch_gui(toggle: bool = False) -> int:
             ul_dd.set_sensitive(has_mmsg)
             add_row(
                 ram_card,
-                "Auto-Unload When Covered",
+                "Unload when covered",
                 ul_dd,
-                "Unloads engine to 0 MB RAM when windows cover the wallpaper; instant resume"
+                "Resume when the desktop is visible."
                 + ("" if has_mmsg else " (MangoWM only)"),
             )
 
@@ -2924,7 +3316,7 @@ def launch_gui(toggle: bool = False) -> int:
             add_row(perf_card, "Scaling Mode", sc_dd)
 
             layers = ["bottom", "background"]
-            ly_dd = Gtk.DropDown.new_from_strings(["bottom (above static wallpaper)", "background"])
+            ly_dd = Gtk.DropDown.new_from_strings(["bottom", "background"])
             ly_dd.set_selected(0 if self.state_data.get("layer", "bottom") == "bottom" else 1)
             ly_dd.connect(
                 "notify::selected",
@@ -2994,13 +3386,13 @@ def launch_gui(toggle: bool = False) -> int:
             add_row(audio_card, "Particle Effects", particles_sw)
 
             # Card 3: Desktop Integration (Wallust)
-            vic_card = make_card("Desktop Integration")
+            desktop_card = make_card("Desktop Integration")
 
             wallust_sw = Gtk.Switch(active=bool(self.state_data.get("wallust_sync", True)))
             wallust_sw.connect("state-set", lambda _w, s: self._switch_setting("wallust_sync", s, restart=False))
             add_row(
-                vic_card,
-                "Sync Colors (Wallust)",
+                desktop_card,
+                "Sync colors with Wallust",
                 wallust_sw,
                 "Recolor the desktop from the live wallpaper"
                 + ("" if theme_hook() else " (install wallust to enable)"),
@@ -3008,10 +3400,10 @@ def launch_gui(toggle: bool = False) -> int:
 
             auto_sw = Gtk.Switch(active=bool(self.state_data.get("autostart", True)))
             auto_sw.connect("state-set", lambda _w, s: self._switch_setting("autostart", s, restart=False))
-            add_row(vic_card, "Restore on Login", auto_sw, "Auto-resume active wallpapers at session start")
+            add_row(desktop_card, "Restore on login", auto_sw, "Requires restore --login in your compositor’s autostart.")
 
             btn_row = Gtk.Box(spacing=8)
-            restart_btn = Gtk.Button(label="↻ Restart Engine Now")
+            restart_btn = Gtk.Button(label="Restart engine")
             restart_btn.set_hexpand(True)
             restart_btn.connect("clicked", self._on_restart_engine_clicked)
             btn_row.append(restart_btn)
@@ -3019,7 +3411,7 @@ def launch_gui(toggle: bool = False) -> int:
             log_btn = Gtk.Button(label="Engine Log")
             log_btn.connect("clicked", self._on_show_log_clicked)
             btn_row.append(log_btn)
-            vic_card.append(btn_row)
+            desktop_card.append(btn_row)
 
             return box
 
@@ -3028,15 +3420,25 @@ def launch_gui(toggle: bool = False) -> int:
 
             def on_key(_c: Any, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
                 mod = state & Gtk.accelerator_get_default_mod_mask()
+                search = self.ws_search if self._in_workshop() else self.search_entry
+                if keyval == Gdk.KEY_F5:
+                    self._refresh_library()
+                    return True
                 if keyval == Gdk.KEY_Escape:
-                    if self.search_entry.has_focus() and self.search_entry.get_text():
-                        self.search_entry.set_text("")
+                    if search.get_text():
+                        search.set_text("")
+                        return True
+                    if self._in_workshop():
+                        self.side_stack.set_visible_child_name("properties")
                         return True
                     self.close()
                     return True
                 if mod == Gdk.ModifierType.CONTROL_MASK:
+                    if keyval in (Gdk.KEY_o, Gdk.KEY_O):
+                        self._on_add_videos_clicked()
+                        return True
                     if keyval in (Gdk.KEY_f, Gdk.KEY_F):
-                        self.search_entry.grab_focus()
+                        search.grab_focus()
                         return True
                     if keyval in (Gdk.KEY_r, Gdk.KEY_R):
                         self._on_random_clicked()
@@ -3047,8 +3449,8 @@ def launch_gui(toggle: bool = False) -> int:
                     if keyval in (Gdk.KEY_m, Gdk.KEY_M):
                         self.mute_btn.set_active(not self.mute_btn.get_active())
                         return True
-                if keyval == Gdk.KEY_slash and not self.search_entry.has_focus():
-                    self.search_entry.grab_focus()
+                if keyval == Gdk.KEY_slash and not search.has_focus():
+                    search.grab_focus()
                     return True
                 return False
 
@@ -3057,232 +3459,205 @@ def launch_gui(toggle: bool = False) -> int:
 
         # ---- Catalog & Thumbnails ----
 
-        def reload_catalog(self) -> None:
+        def reload_catalog(self, preferred: str | None = None) -> None:
             self.state_data = load_state()
             self.catalog = scan_wallpapers(self.state_data.get("extra_dirs"))
+            if not preferred and self.selected_item:
+                preferred = self.selected_item.key
+            # Select currently active wallpaper if possible, else first
+            mode, assignments, span = active_plan(self.state_data, self.monitors, {w.key: w for w in self.catalog})
+            current = span or assignments.get(self._current_target_code())
+            if not current and mode == "clone":
+                current = next(iter(assignments.values()), None)
+            if preferred is None and current:
+                preferred = current.key
+
             while child := self.flowbox.get_first_child():
                 self.flowbox.remove(child)
             self.card_widgets.clear()
             self.card_pictures.clear()
             self.card_badges.clear()
-            self.card_fav_labels.clear()
-
-            favs = set(self.state_data.get("favorites") or [])
+            self.card_stars.clear()
+            self.favorites = set(self.state_data.get("favorites") or [])
             for item in self.catalog:
-                fb_child = self._create_card(item, item.key in favs)
-                self.flowbox.append(fb_child)
-                self.card_widgets[item.key] = fb_child
+                child = self._create_card(item)
+                self.flowbox.append(child)
+                self.card_widgets[item.key] = child
 
-            self._refresh_card_active_badges()
-            self.flowbox.invalidate_filter()
-            self._update_count_label()
+            self._update_results(preferred=preferred)
+            self._sync_download_action()
+            self.displayed_assignments = None
+            self.refresh_status_banner()
+            self.thumb_generation += 1
+            # Show the current wallpaper first, even on a cold thumbnail cache.
+            pending = sorted(self.catalog, key=lambda item: item != self.selected_item)
+            threading.Thread(target=self._load_thumbnails_bg, args=(pending, self.thumb_generation),
+                             daemon=True).start()
 
-            # Select currently active wallpaper if possible, else first
-            initial_key = None
-            foc = focused_monitor_name(self.monitors)
-            if self.state_data.get("mode") == "span":
-                initial_key = self.state_data.get("span_wallpaper")
-            elif self.state_data.get("mode") == "clone":
-                initial_key = self.state_data.get("clone_wallpaper")
-            else:
-                initial_key = (self.state_data.get("assignments") or {}).get(foc)
-            if initial_key and initial_key in self.card_widgets:
-                self.flowbox.select_child(self.card_widgets[initial_key])
-            elif self.catalog:
-                first_key = self.catalog[0].key
-                self.flowbox.select_child(self.card_widgets[first_key])
-
-            threading.Thread(target=self._load_thumbnails_bg, args=(list(self.catalog),), daemon=True).start()
-
-        def _create_card(self, item: WallpaperItem, is_fav: bool) -> Gtk.FlowBoxChild:
-            fb_child = Gtk.FlowBoxChild()
-            fb_child.wp_item = item  # type: ignore[attr-defined]
-
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            card.add_css_class("wp-card")
-            card.set_size_request(220, -1)
-
-            overlay = Gtk.Overlay()
-            overlay.add_css_class("thumb-frame")
-            overlay.set_size_request(210, 120)
-
-            pic = Gtk.Picture()
-            pic.set_content_fit(Gtk.ContentFit.COVER)
-            pic.set_can_shrink(True)
-            pic.set_size_request(210, 120)
+        def _create_card(self, item: WallpaperItem) -> Gtk.FlowBoxChild:
+            child = Gtk.FlowBoxChild()
+            child.wp_item = item  # type: ignore[attr-defined]
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            overlay = Gtk.Overlay(css_classes=["thumb-frame"], overflow=Gtk.Overflow.HIDDEN)
+            pic = Cover()
             overlay.set_child(pic)
             self.card_pictures[item.key] = pic
-
-            # Top-left type + audio badge
-            badge_text = item.wp_type.upper() + (" · ♪" if item.audio_reactive else "")
-            type_badge = Gtk.Label(label=badge_text)
-            type_badge.add_css_class("mono-badge")
-            type_badge.set_halign(Gtk.Align.START)
-            type_badge.set_valign(Gtk.Align.START)
-            type_badge.set_margin_top(6)
-            type_badge.set_margin_start(6)
-            overlay.add_overlay(type_badge)
-
-            # Top-right active monitor badge
-            mon_badge = Gtk.Label(label="")
-            mon_badge.add_css_class("accent-badge")
-            mon_badge.set_halign(Gtk.Align.END)
-            mon_badge.set_valign(Gtk.Align.START)
-            mon_badge.set_margin_top(6)
-            mon_badge.set_margin_end(6)
-            mon_badge.set_visible(False)
-            overlay.add_overlay(mon_badge)
-            self.card_badges[item.key] = mon_badge
-
+            # Top-right active monitor badge moved to the leading edge.
+            badge = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.START, margin_top=8,
+                              margin_start=8, visible=False, css_classes=["monitor-label"])
+            overlay.add_overlay(badge)
+            self.card_badges[item.key] = badge
             card.append(overlay)
 
-            bottom_row = Gtk.Box(spacing=6)
-            title_lbl = Gtk.Label(
-                label=item.title,
-                xalign=0,
-                hexpand=True,
-                ellipsize=Pango.EllipsizeMode.END,
-                max_width_chars=24,
-            )
-            title_lbl.add_css_class("wp-title")
-            title_lbl.set_tooltip_text(item.title)
-            bottom_row.append(title_lbl)
+            row = Gtk.Box(spacing=6, margin_top=5)
+            title = Gtk.Label(label=item.title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                              max_width_chars=16, css_classes=["wp-title"])
+            title.set_tooltip_text(item.title)
+            row.append(title)
+            star = Gtk.Image(icon_name="starred-symbolic", visible=item.key in self.favorites,
+                             pixel_size=14, css_classes=["star"])
+            row.append(star)
+            self.card_stars[item.key] = star
+            card.append(row)
+            # Top-left type + audio badge now appears below the title.
+            source = SOURCE_NAMES.get(item.source, item.source.capitalize())
+            text = f"{source}  ·  {item.wp_type.capitalize()}"
+            if item.audio_reactive:
+                text += "  ·  Audio reactive"
+            card.append(Gtk.Label(label=text, xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                                  max_width_chars=20, css_classes=["dim-label"]))
+            child.set_child(card)
+            return child
 
-            fav_lbl = Gtk.Label(label="★" if is_fav else "")
-            bottom_row.append(fav_lbl)
-            self.card_fav_labels[item.key] = fav_lbl
-            card.append(bottom_row)
-
-            sub_parts = [item.source.capitalize()]
-            if item.tags:
-                sub_parts.append(item.tags[0])
-            sub_lbl = Gtk.Label(
-                label=" · ".join(sub_parts),
-                xalign=0,
-                ellipsize=Pango.EllipsizeMode.END,
-            )
-            sub_lbl.add_css_class("dim-label")
-            card.append(sub_lbl)
-
-            fb_child.set_child(card)
-            return fb_child
-
-        def _load_thumbnails_bg(self, items: list[WallpaperItem]) -> None:
+        def _load_thumbnails_bg(self, items: list[WallpaperItem], generation: int) -> None:
             for item in items:
-                thumb = ensure_thumbnail(item)
-                if thumb and thumb.is_file():
-                    GLib.idle_add(self._set_card_thumb, item.key, thumb)
+                if generation != self.thumb_generation:
+                    return
+                path = ensure_thumbnail(item)
+                if path:
+                    try:
+                        pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), 480, 270, True)
+                    except GLib.Error:
+                        continue
+                    GLib.idle_add(self._set_card_thumb, item.key, generation, pix)
             python_malloc_trim()
 
-        def _set_card_thumb(self, key: str, path: Path) -> bool:
-            pic = self.card_pictures.get(key)
-            if pic is not None:
-                try:
-                    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), 320, 180, True)
-                    pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
-                except GLib.Error:
-                    pic.set_filename(str(path))
+        def _set_card_thumb(self, key: str, generation: int, pix: GdkPixbuf.Pixbuf) -> bool:
+            if generation == self.thumb_generation and key in self.card_pictures:
+                texture = texture_from_pixbuf(pix)
+                self.card_pictures[key].set_paintable(texture)
+                if self.selected_item and key == self.selected_item.key and self.anim_iter is None:
+                    self.inspector_picture.set_paintable(texture)
             return False
 
         # ---- Filtering & Status ----
 
         def _filter_card(self, child: Gtk.FlowBoxChild) -> bool:
-            item: WallpaperItem = getattr(child, "wp_item", None)
-            if item is None:
-                return False
-            f = self.active_filter
-            if f == "favorites" and item.key not in set(self.state_data.get("favorites") or []):
-                return False
-            if f == "local" and item.source != "local":
-                return False
-            if f == "workshop" and item.source != "workshop":
-                return False
-            if f == "presets" and item.source != "presets":
-                return False
-            if f == "scene" and item.wp_type != "scene":
-                return False
-            if f == "video" and item.wp_type != "video":
-                return False
-            if f == "audio" and not item.audio_reactive:
-                return False
+            return child.wp_item.key in self.visible_keys
 
-            if self.search_text:
-                haystack = " ".join(
-                    [item.title, item.workshop_id, item.wp_type, item.source, *item.tags]
-                ).lower()
-                if self.search_text not in haystack:
-                    return False
-            return True
+        def _update_results(self, *_args: Any, preferred: str | None = None) -> None:
+            source = SOURCES[self.source_filter.get_selected()][0]
+            kind = KINDS[self.kind_filter.get_selected()][0]
+            starred = self.favorites_only.get_active()
+            query = self.search_entry.get_text()
+            self.visible_keys = {
+                item.key for item in self.catalog
+                if matches_wallpaper(item, source, kind, starred, self.favorites, query)
+            }
+            self.flowbox.invalidate_filter()
+            total, count = len(self.catalog), len(self.visible_keys)
+            self.count_label.set_text(str(count) if count == total else f"{count} / {total}")
+            self.gallery_scroll.set_visible(bool(count))
+            self.random_btn.set_sensitive(bool(count))
+            self.empty.set_visible(not count)
+            self.details.set_visible(bool(count))
+            self.shortcuts.set_visible(not count)
+            if not count:
+                self.selected_item = None
+                self._stop_preview_anim()
+                self.inspector_picture.set_paintable(None)
+                self.empty_title.set_text("No matches" if total else "Your library is empty")
+                self.empty_hint.set_text("Try a different search or filter." if total
+                                         else "Add a video or get a wallpaper from the Workshop.")
+                self.empty_btn.set_label("Clear filters" if total else "Add videos")
+                return
+            if not preferred and self.selected_item:
+                preferred = self.selected_item.key
+            if preferred not in self.visible_keys:
+                preferred = next(w.key for w in self.catalog if w.key in self.visible_keys)
+            child = self.card_widgets[preferred]
+            self.flowbox.select_child(child)
+            # BROWSE keeps its selection when filtering hides every child. Showing
+            # the same child again doesn't emit selected-children-changed.
+            if self.selected_item is None:
+                self._on_selection_changed(self.flowbox)
+            if not self.get_mapped():
+                child.grab_focus()
 
-        def _update_count_label(self) -> None:
-            visible = sum(1 for c in self.card_widgets.values() if self._filter_card(c))
-            self.count_label.set_text(f"{visible} / {len(self.catalog)} wallpapers")
+        def _clear_filters(self) -> None:
+            self.search_entry.set_text("")
+            self.source_filter.set_selected(0)
+            self.kind_filter.set_selected(0)
+            self.favorites_only.set_active(False)
+
+        def _empty_action(self, *_args: Any) -> None:
+            if self.catalog:
+                self._clear_filters()
+            else:
+                self._on_add_videos_clicked()
 
         def refresh_status_banner(self) -> None:
             self.state_data = load_state()
-            st = daemon_status()
+            st = daemon_status(self.monitors, self.catalog)
             running = st["running"]
-            active_map: dict[str, str] = st["active_wallpapers"]
-
-            self.status_pill.remove_css_class("status-running")
-            self.status_pill.remove_css_class("status-stopped")
+            paused = st["occluded"] and st["enabled"]
             if running:
-                ram_txt = f" · {st['pss_mb']:.0f} MB" if st.get("pss_mb") else ""
-                self.status_pill.set_text(f"● Active · {self.state_data.get('fps', 30)} FPS{ram_txt}")
-                self.status_pill.add_css_class("status-running")
-            elif st.get("occluded") and st.get("enabled"):
-                self.status_pill.set_text("◐ Auto-Paused (Covered · 0 MB)")
-                self.status_pill.add_css_class("status-running")
+                ram = f"   {st['pss_mb']:.0f} MB" if st["pss_mb"] else ""
+                self.status_label.set_text(f"●  Running   {st['fps']} FPS{ram}")
+                self.status_label.set_css_classes(["running"])
             else:
-                self.status_pill.set_text("○ Stopped (0 MB)")
-                self.status_pill.add_css_class("status-stopped")
-
+                self.status_label.set_text("●  Paused while covered" if paused else "●  Stopped")
+                self.status_label.set_css_classes(["dim-label"])
+            self.stop_btn.set_sensitive(bool(running or st["enabled"]))
             self.updating_controls = True
-            self.mute_btn.set_active(bool(self.state_data.get("silent")))
-            self.mute_btn.set_label("🔇 Muted" if self.state_data.get("silent") else "🔊 Audio")
-            if hasattr(self, "silent_switch"):
-                self.silent_switch.set_active(not bool(self.state_data.get("silent")))
+            muted = st["silent"]
+            self.mute_btn.set_active(muted)
+            self.mute_btn.set_icon_name("audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic")
+            self.mute_btn.set_tooltip_text("Unmute audio (Ctrl+M)" if muted else "Mute audio (Ctrl+M)")
+            self.mute_btn.set_css_classes(["flat", "image-button"] + (["muted"] if muted else []))
+            self.silent_switch.set_active(not muted)
             self.updating_controls = False
 
-            # Rebuild per-monitor live pills
-            while child := self.monitors_row.get_first_child():
-                self.monitors_row.remove(child)
+            active = st["active_wallpapers"] if running or paused else {}
+            # Rebuild per-monitor live pills only when assignments change.
+            if self.displayed_assignments != active:
+                self.displayed_assignments = active
+                while child := self.monitors_row.get_first_child():
+                    self.monitors_row.remove(child)
+                for m in self.monitors:
+                    row = Gtk.Box(spacing=6)
+                    row.append(Gtk.Image(icon_name="video-display-symbolic", css_classes=["dim-label"]))
+                    row.append(Gtk.Label(label=m.name))
+                    title = active.get(m.name, "Static")
+                    row.append(Gtk.Label(label=title, tooltip_text=title, ellipsize=Pango.EllipsizeMode.END,
+                                         max_width_chars=24, css_classes=["dim-label"]))
+                    if m.name in active:
+                        row.append(self._button("window-close", f"Clear {m.name}",
+                                                lambda _b, name=m.name: self._on_clear_monitor(name)))
+                    self.monitors_row.append(row)
+                self._refresh_card_active_badges(running or paused)
 
-            for m in self.monitors:
-                pill = Gtk.Box(spacing=8)
-                pill.add_css_class("monitor-pill")
-                active_title = active_map.get(m.name) if running else None
-                txt = f"{m.name}: {active_title}" if active_title else f"{m.name}: Static"
-                lbl = Gtk.Label(
-                    label=txt,
-                    ellipsize=Pango.EllipsizeMode.END,
-                    max_width_chars=34,
-                )
-                pill.append(lbl)
-                if active_title:
-                    clr = Gtk.Button(label="×")
-                    clr.set_tooltip_text(f"Clear Wallpaper Engine on {m.name} and show static wallpaper")
-                    clr.connect("clicked", lambda _b, mn=m.name: self._on_clear_monitor(mn))
-                    pill.append(clr)
-                self.monitors_row.append(pill)
-
-            self._refresh_card_active_badges(running=running)
-
-        def _refresh_card_active_badges(self, running: bool | None = None) -> None:
-            if running is None:
-                running = daemon_status()["running"]
+        def _refresh_card_active_badges(self, running: bool) -> None:
             key_mons: dict[str, list[str]] = {}
             if running:
-                mode = self.state_data.get("mode", "per-monitor")
-                if mode == "span" and self.state_data.get("span_wallpaper"):
-                    key_mons.setdefault(self.state_data["span_wallpaper"], []).append("SPAN")
-                elif mode == "clone" and self.state_data.get("clone_wallpaper"):
-                    key_mons.setdefault(self.state_data["clone_wallpaper"], []).append("ALL")
+                mode, assigned, span = active_plan(self.state_data, self.monitors, {w.key: w for w in self.catalog})
+                if span:
+                    key_mons[span.key] = ["Span"]
+                elif mode == "clone" and assigned:
+                    key_mons[next(iter(assigned.values())).key] = ["All displays"]
                 else:
-                    for m in self.monitors:
-                        k = (self.state_data.get("assignments") or {}).get(m.name)
-                        if k:
-                            key_mons.setdefault(k, []).append(m.name)
+                    for name, item in assigned.items():
+                        key_mons.setdefault(item.key, []).append(name)
 
             for key, lbl in self.card_badges.items():
                 mons = key_mons.get(key)
@@ -3294,6 +3669,10 @@ def launch_gui(toggle: bool = False) -> int:
 
         def _periodic_status_tick(self) -> bool:
             self.refresh_status_banner()
+            enabled = self.state_data["steam_integration"]
+            if self.steam_switch.get_active() != enabled:
+                # Reflect changes made with the CLI without saving over them.
+                self.steam_switch.set_active(enabled)
             return True
 
         # ---- Inspector & Animated Preview ----
@@ -3304,8 +3683,11 @@ def launch_gui(toggle: bool = False) -> int:
                 self.anim_timer_id = 0
             self.anim_iter = None
 
-        def _start_preview_for(self, item: WallpaperItem) -> None:
+        def _sync_preview(self, *_args: Any) -> None:
             self._stop_preview_anim()
+            item = self.selected_item
+            if item is None or self.side_stack.get_visible_child() != self.details_page:
+                return
             prev = item.preview_path
             if prev and prev.is_file() and prev.suffix.lower() == ".gif":
                 try:
@@ -3313,17 +3695,13 @@ def launch_gui(toggle: bool = False) -> int:
                     if not anim.is_static_image():
                         self.anim_iter = anim.get_iter(None)
                         pix = self.anim_iter.get_pixbuf()
-                        self.inspector_picture.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
+                        self.inspector_picture.set_paintable(texture_from_pixbuf(pix))
                         delay = max(40, self.anim_iter.get_delay_time())
                         self.anim_timer_id = GLib.timeout_add(delay, self._advance_gif_frame)
                         return
                 except GLib.Error:
                     pass
-            thumb = ensure_thumbnail(item)
-            if thumb and thumb.is_file():
-                self.inspector_picture.set_filename(str(thumb))
-            else:
-                self.inspector_picture.set_paintable(None)
+            self.inspector_picture.set_paintable(self.card_pictures[item.key].get_paintable())
 
         def _advance_gif_frame(self) -> bool:
             if self.anim_iter is None:
@@ -3331,7 +3709,7 @@ def launch_gui(toggle: bool = False) -> int:
                 return False
             self.anim_iter.advance(None)
             pix = self.anim_iter.get_pixbuf()
-            self.inspector_picture.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
+            self.inspector_picture.set_paintable(texture_from_pixbuf(pix))
             delay = max(40, self.anim_iter.get_delay_time())
             self.anim_timer_id = GLib.timeout_add(delay, self._advance_gif_frame)
             return False
@@ -3339,30 +3717,35 @@ def launch_gui(toggle: bool = False) -> int:
         def _on_selection_changed(self, _fb: Gtk.FlowBox) -> None:
             selected = self.flowbox.get_selected_children()
             if not selected:
+                self.selected_item = None
+                self._stop_preview_anim()
                 return
             item: WallpaperItem = getattr(selected[0], "wp_item", None)
             if item is None:
                 return
             self.selected_item = item
+            self.details_page.get_vadjustment().set_value(0)
             self.inspector_title.set_text(item.title)
+            self.inspector_title.set_tooltip_text(item.title)
             self.remove_btn.set_visible(item.source == "local")
 
-            meta_bits = [item.source.capitalize(), item.wp_type.upper()]
+            meta_bits = [SOURCE_NAMES.get(item.source, item.source.capitalize()), item.wp_type.capitalize()]
             if item.workshop_id:
                 meta_bits.append(f"ID {item.workshop_id}")
             if item.audio_reactive:
-                meta_bits.append("♪ Audio-Reactive")
-            if item.tags:
-                meta_bits.append(", ".join(item.tags[:4]))
+                meta_bits.append("Audio reactive")
+            tags = [tag for tag in item.tags if tag.casefold() != meta_bits[0].casefold()]
+            if tags:
+                meta_bits.append(", ".join(tags[:4]))
             self.inspector_meta.set_text(" · ".join(meta_bits))
 
             self.updating_controls = True
             is_fav = item.key in set(self.state_data.get("favorites") or [])
             self.fav_btn.set_active(is_fav)
-            self.fav_btn.set_label("★" if is_fav else "☆")
+            self.fav_btn.set_icon_name("starred-symbolic" if is_fav else "non-starred-symbolic")
             self.updating_controls = False
 
-            self._start_preview_for(item)
+            self._sync_preview()
             self._rebuild_properties_panel(item)
 
         def _rebuild_properties_panel(self, item: WallpaperItem) -> None:
@@ -3371,7 +3754,7 @@ def launch_gui(toggle: bool = False) -> int:
 
             if item.description:
                 exp = Gtk.Expander(label="Description")
-                desc_lbl = Gtk.Label(label=item.description[:900], xalign=0, wrap=True, selectable=True)
+                desc_lbl = Gtk.Label(label=item.description[:900], xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=36, selectable=True)
                 desc_lbl.add_css_class("dim-label")
                 desc_lbl.set_margin_top(6)
                 exp.set_child(desc_lbl)
@@ -3391,11 +3774,11 @@ def launch_gui(toggle: bool = False) -> int:
             saved_map = (self.state_data.get("properties") or {}).get(item.key) or {}
 
             top_bar = Gtk.Box(spacing=8)
-            info_lbl = Gtk.Label(label=f"{len(editable)} customizable properties", xalign=0, hexpand=True)
-            info_lbl.add_css_class("dim-label")
+            info_lbl = Gtk.Label(label="Properties", xalign=0, hexpand=True)
+            info_lbl.add_css_class("section-heading")
             top_bar.append(info_lbl)
 
-            reset_btn = Gtk.Button(label="Reset Defaults")
+            reset_btn = Gtk.Button(label="Reset")
             reset_btn.connect("clicked", lambda *_: self._reset_item_properties(item))
             top_bar.append(reset_btn)
             self.props_box.append(top_bar)
@@ -3412,7 +3795,7 @@ def launch_gui(toggle: bool = False) -> int:
                         current_card.add_css_class("card-panel")
                         self.props_box.append(current_card)
                         card_has_rows = False
-                    hdr = Gtk.Label(label=prop.label, xalign=0)
+                    hdr = Gtk.Label(label=prop.label, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
                     hdr.add_css_class("section-heading")
                     current_card.append(hdr)
                     continue
@@ -3421,6 +3804,7 @@ def launch_gui(toggle: bool = False) -> int:
                 row = Gtk.Box(spacing=10)
                 lbl = Gtk.Label(
                     label=prop.label,
+                    wrap_mode=Pango.WrapMode.WORD_CHAR,
                     xalign=0,
                     hexpand=True,
                     wrap=True,
@@ -3458,6 +3842,7 @@ def launch_gui(toggle: bool = False) -> int:
                 elif prop.prop_type == "combo" and prop.options:
                     labels = [o[0] for o in prop.options]
                     vals = [o[1] for o in prop.options]
+                    row.set_orientation(Gtk.Orientation.VERTICAL)
                     dd = Gtk.DropDown.new_from_strings(labels)
                     sel = vals.index(str(cur_val)) if str(cur_val) in vals else 0
                     dd.set_selected(sel)
@@ -3543,48 +3928,25 @@ def launch_gui(toggle: bool = False) -> int:
         def _update_apply_button_label(self) -> None:
             code = self._current_target_code()
             if code == "all":
-                self.apply_btn.set_label("Apply to All Monitors")
+                self.apply_btn.set_label("Apply to all displays")
             elif code == "span":
-                self.apply_btn.set_label("Span Across Monitors")
+                self.apply_btn.set_label("Span across displays")
             else:
                 self.apply_btn.set_label(f"Apply to {code}")
 
         def _on_target_changed(self, *_args: Any) -> None:
             self._update_apply_button_label()
 
-        def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
-            self.search_text = entry.get_text().strip().lower()
-            self.flowbox.invalidate_filter()
-            self._update_count_label()
-
-        def _on_filter_toggled(self, btn: Gtk.ToggleButton, key: str) -> None:
-            if self.updating_controls:
-                return
-            if not btn.get_active():
-                if self.active_filter == key:
-                    self.updating_controls = True
-                    btn.set_active(True)
-                    self.updating_controls = False
-                return
-            self.updating_controls = True
-            for k, other in self.filter_buttons.items():
-                if k != key:
-                    other.set_active(False)
-            self.updating_controls = False
-            self.active_filter = key
-            self.flowbox.invalidate_filter()
-            self._update_count_label()
-
         def _on_card_activated(self, _fb: Gtk.FlowBox, child: Gtk.FlowBoxChild) -> None:
             self.flowbox.select_child(child)
             self._on_apply_clicked()
 
         def _on_apply_clicked(self, *_args: Any) -> None:
-            if not self.selected_item:
+            if not self.selected_item or not self.apply_btn.get_sensitive():
                 return
             target = self._current_target_code()
             item = self.selected_item
-            self.footer_label.set_text(f"Applying “{item.title}” to {target}…")
+            self._show_feedback(f"Applying “{item.title}”…")
             self.apply_btn.set_sensitive(False)
 
             def work() -> tuple[bool, str]:
@@ -3592,7 +3954,7 @@ def launch_gui(toggle: bool = False) -> int:
 
             def done(ok: bool, msg: str) -> bool:
                 self.apply_btn.set_sensitive(True)
-                self.footer_label.set_text(msg)
+                self._show_feedback(msg)
                 self.refresh_status_banner()
                 return False
 
@@ -3602,13 +3964,10 @@ def launch_gui(toggle: bool = False) -> int:
             ).start()
 
         def _on_random_clicked(self, *_args: Any) -> None:
-            visible_items = [
-                getattr(c, "wp_item")
-                for c in self.card_widgets.values()
-                if self._filter_card(c) and getattr(c, "wp_item", None) is not None
-            ]
-            pool = visible_items or self.catalog
-            if not pool:
+            if self._in_workshop():
+                return
+            pool = [w for w in self.catalog if w.key in self.visible_keys]
+            if not pool or not self.apply_btn.get_sensitive():
                 return
             choices = [w for w in pool if self.selected_item is None or w.key != self.selected_item.key] or pool
             pick = random.choice(choices)
@@ -3620,8 +3979,12 @@ def launch_gui(toggle: bool = False) -> int:
         def _on_window_preview_clicked(self, *_args: Any) -> None:
             if not self.selected_item:
                 return
-            preview_in_window(self.selected_item, self.state_data)
-            self.footer_label.set_text(f"Opened window preview for “{self.selected_item.title}”")
+            try:
+                preview_in_window(self.selected_item, self.state_data)
+            except (OSError, ValueError) as exc:
+                self._show_feedback(str(exc))
+                return
+            self._show_feedback(f"Opened window preview for “{self.selected_item.title}”")
 
         def _on_open_folder_clicked(self, *_args: Any) -> None:
             if not self.selected_item:
@@ -3643,17 +4006,16 @@ def launch_gui(toggle: bool = False) -> int:
             if btn.get_active():
                 if key not in favs:
                     favs.append(key)
-                btn.set_label("★")
+                btn.set_icon_name("starred-symbolic")
             else:
                 favs = [k for k in favs if k != key]
-                btn.set_label("☆")
+                btn.set_icon_name("non-starred-symbolic")
             self.state_data["favorites"] = favs
             save_state(self.state_data)
-            if key in self.card_fav_labels:
-                self.card_fav_labels[key].set_text("★" if btn.get_active() else "")
-            if self.active_filter == "favorites":
-                self.flowbox.invalidate_filter()
-                self._update_count_label()
+            self.favorites = set(favs)
+            self.card_stars[key].set_visible(btn.get_active())
+            if self.favorites_only.get_active():
+                self._update_results()
 
         def _on_quick_mute_toggled(self, btn: Gtk.ToggleButton) -> None:
             if self.updating_controls:
@@ -3704,14 +4066,14 @@ def launch_gui(toggle: bool = False) -> int:
                 return start_or_restart_daemon(st_copy, sync_theme=sync_theme)
 
             def done(_ok: bool, msg: str) -> bool:
-                self.footer_label.set_text(msg)
+                self._show_feedback(msg)
                 self.refresh_status_banner()
                 return False
 
             threading.Thread(target=lambda: GLib.idle_add(done, *work()), daemon=True).start()
 
         def _on_restart_engine_clicked(self, *_args: Any) -> None:
-            self.footer_label.set_text("Restarting Wallpaper Engine…")
+            self._show_feedback("Restarting Wallpaper Engine…")
             self._restart_bg(sync_theme=True)
 
         def _on_clear_monitor(self, mon_name: str) -> None:
@@ -3719,7 +4081,7 @@ def launch_gui(toggle: bool = False) -> int:
                 return clear_monitor(mon_name)
 
             def done(_ok: bool, msg: str) -> bool:
-                self.footer_label.set_text(msg)
+                self._show_feedback(msg)
                 self.refresh_status_banner()
                 return False
 
@@ -3727,7 +4089,7 @@ def launch_gui(toggle: bool = False) -> int:
 
         def _on_stop_all_clicked(self, *_args: Any) -> None:
             stop_daemon(update_enabled=True)
-            self.footer_label.set_text("Stopped Wallpaper Engine · static wallpaper active")
+            self._show_feedback("Stopped Wallpaper Engine on all displays.")
             self.refresh_status_banner()
 
         def _on_show_log_clicked(self, *_args: Any) -> None:
@@ -3755,6 +4117,11 @@ def launch_gui(toggle: bool = False) -> int:
 
         def _on_close(self, *_args: Any) -> bool:
             self._stop_preview_anim()
+            self.thumb_generation += 1
+            self.ws_generation += 1
+            GLib.source_remove(self.status_timer)
+            if self.feedback_timer:
+                GLib.source_remove(self.feedback_timer)
             gui_pid_file.unlink(missing_ok=True)
             return False
 
