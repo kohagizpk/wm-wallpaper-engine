@@ -43,6 +43,9 @@ def exercise(window, we):
     window._load_workshop_previews = Mock()
     window.side_stack.set_visible_child_name("workshop")
     assert window.gallery_stack.get_visible_child_name() == "workshop"
+    window.ws_search.set_text("https://steamcommunity.com/sharedfiles/filedetails/?id=777777")
+    window.ws_search.emit("activate")
+    assert window.ws_entry.get_text() == "777777"
     window.ws_search.set_text("forest")
     window.ws_search.emit("activate")
     window._search_workshop.assert_called_with("forest", 1)

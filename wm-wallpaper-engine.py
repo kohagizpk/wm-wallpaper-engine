@@ -66,7 +66,7 @@ CACHE_DIR = CACHE_BASE / APP_NAME
 THUMBS_DIR = CACHE_DIR / "thumbs"
 STILLS_DIR = CACHE_DIR / "stills"
 MEMOPT_SO = CACHE_DIR / "libwe_memopt.so"
-MEMOPT_SRC_VERSION = "v4"
+MEMOPT_SRC_VERSION = "v5"
 # Data (not cache) so a cache wipe never deletes the user's wallpapers.
 DATA_DIR = _xdg("XDG_DATA_HOME", ".local/share") / APP_NAME
 LIBRARY_DIR = DATA_DIR / "library"        # videos imported by the user
@@ -203,11 +203,27 @@ def _desktop_paths() -> tuple[Path, Path, Path]:
     )
 
 
+def clean_external_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip AppImage mount variables so external child processes never hold FUSE mounts."""
+    env = dict(os.environ if base is None else base)
+    for var in ("APPIMAGE", "APPDIR", "OWD", "ARGV0"):
+        env.pop(var, None)
+    return env
+
+
 def install_desktop() -> str:
     """Register the app in launchers (rofi drun, app menus) and put a command on PATH."""
     desktop, icon, link = _desktop_paths()
     cmd = self_command()
     target = cmd[0] if len(cmd) == 1 else cmd[1]  # the AppImage, or this script
+    target_path = Path(target)
+    if len(cmd) > 1 and target_path.is_file():
+        try:
+            mode = stat.S_IMODE(target_path.stat().st_mode)
+            if not (mode & stat.S_IXUSR):
+                target_path.chmod(mode | 0o755)
+        except OSError:
+            pass
     atomic_write_text(icon, APP_ICON_SVG)
     atomic_write_text(desktop, desktop_entry(str(link)))
     link.parent.mkdir(parents=True, exist_ok=True)
@@ -261,11 +277,15 @@ def process_alive(pid: int, start_token: str | None = None) -> bool:
     return True if start_token is None else (current == start_token)
 
 
+def _is_engine_exe_name(name: str) -> bool:
+    return name in ("linux-wallpaperengine", ".linux-wallpaperengine-wrapped")
+
+
 def session_engine_pids() -> list[int]:
     """Find linux-wallpaperengine processes running in this user's Wayland session."""
     uid = str(os.getuid())
     res = subprocess.run(
-        ["pgrep", "-u", uid, "-f", r"(^|/)linux-wallpaperengine( |$)"],
+        ["pgrep", "-u", uid, "-f", r"(^|/)\.?linux-wallpaperengine(-wrapped)?( |$)"],
         capture_output=True,
         text=True,
         check=False,
@@ -288,7 +308,7 @@ def session_engine_pids() -> list[int]:
                 continue
             # Ignore preview windows launched without --screen-root / --screen-span
             is_engine_bin = any(
-                Path(part).name == "linux-wallpaperengine" for part in exe_parts[:3]
+                _is_engine_exe_name(Path(part).name) for part in exe_parts[:4]
             )
             if not is_engine_bin:
                 continue
@@ -378,6 +398,28 @@ class MonitorInfo:
     active: bool = False
 
 
+def is_mangowm_session() -> bool:
+    """True only when mmsg is installed AND a live MangoWM IPC socket answers."""
+    if not shutil.which("mmsg"):
+        return False
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or os.environ.get("SWAYSOCK") or os.environ.get("NIRI_SOCKET"):
+        if not os.environ.get("MANGO_INSTANCE_SIGNATURE"):
+            return False
+    if os.environ.get("MANGO_INSTANCE_SIGNATURE"):
+        return True
+    try:
+        res = subprocess.run(
+            ["mmsg", "get", "version"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def get_monitors() -> list[MonitorInfo]:
     if shutil.which("mmsg"):
         try:
@@ -398,8 +440,9 @@ def get_monitors() -> list[MonitorInfo]:
                     scale = float(item.get("scale") or 1.0)
                     logical_w = int(item.get("width") or 1920)
                     logical_h = int(item.get("height") or 1080)
-                    phys_w = round(logical_w * scale) if scale > 1.01 else logical_w
-                    phys_h = round(logical_h * scale) if scale > 1.01 else logical_h
+                    scaled = scale > 0 and abs(scale - 1.0) > 0.01
+                    phys_w = round(logical_w * scale) if scaled else logical_w
+                    phys_h = round(logical_h * scale) if scaled else logical_h
                     monitors.append(
                         MonitorInfo(
                             name=str(item["name"]),
@@ -626,6 +669,25 @@ def _parse_json_lenient(path: Path) -> dict[str, Any] | None:
             return None
 
 
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+        return num if num == num and num not in (float("inf"), float("-inf")) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _parse_properties(raw_props: Any) -> list[PropertyDef]:
     if not isinstance(raw_props, dict):
         return []
@@ -638,15 +700,22 @@ def _parse_properties(raw_props: Any) -> list[PropertyDef]:
             continue
         if ptype == "text":
             ptype = "textinput"
-        order = int(spec.get("order", spec.get("index", idx)))
-        label = _clean_label(str(spec.get("text") or ""), key)
+        raw_order = spec.get("order")
+        if raw_order is None:
+            raw_order = spec.get("index")
+        order = _safe_int(raw_order, idx)
+        label = _clean_label(str(spec.get("text") or ""), str(key))
         val = spec.get("value")
-        min_v = float(spec.get("min", 0.0))
-        max_v = float(spec.get("max", 100.0))
+        min_v = _safe_float(spec.get("min"), 0.0)
+        max_v = _safe_float(spec.get("max"), 100.0)
+        if max_v < min_v:
+            min_v, max_v = max_v, min_v
         fraction = bool(spec.get("fraction", False))
-        precision = int(spec.get("precision", 2 if fraction else 0))
+        precision = _safe_int(spec.get("precision"), 2 if fraction else 0)
         default_step = 0.1 if fraction else (1.0 if (max_v - min_v) >= 5 else 0.05)
-        step = float(spec.get("step", default_step) or default_step)
+        step = _safe_float(spec.get("step"), default_step)
+        if step <= 0:
+            step = default_step
         options: list[tuple[str, str]] = []
         if ptype == "combo" and isinstance(spec.get("options"), list):
             for opt in spec["options"]:
@@ -703,7 +772,7 @@ def _parse_wallpaper_dir(folder: Path, source: str) -> WallpaperItem | None:
     video_path: Path | None = None
     if file_rel and (folder / file_rel).is_file():
         cand = folder / file_rel
-        if cand.suffix.lower() in {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"}:
+        if cand.suffix.lower() in VIDEO_EXTS:
             video_path = cand
 
     general = data.get("general") if isinstance(data.get("general"), dict) else {}
@@ -756,7 +825,10 @@ def scan_wallpapers(extra_dirs: list[str] | None = None) -> list[WallpaperItem]:
                 continue
             if real in seen_folders:
                 continue
-            item = _parse_wallpaper_dir(real, source)
+            try:
+                item = _parse_wallpaper_dir(real, source)
+            except Exception:
+                continue
             if item:
                 seen_folders.add(real)
                 items.append(item)
@@ -777,7 +849,10 @@ def scan_wallpapers(extra_dirs: list[str] | None = None) -> list[WallpaperItem]:
             except OSError:
                 continue
             if real not in seen_folders:
-                item = _parse_wallpaper_dir(real, "custom")
+                try:
+                    item = _parse_wallpaper_dir(real, "custom")
+                except Exception:
+                    item = None
                 if item:
                     seen_folders.add(real)
                     items.append(item)
@@ -856,7 +931,9 @@ def import_video(src: Path, title: str = "") -> WallpaperItem:
             "tags": ["My Videos"],
             "description": f"Imported from {src.name}",
         }
-        if _grab_frame(tmp / video_name, tmp / "preview.jpg"):
+        if ext == ".gif":
+            project["preview"] = video_name
+        elif _grab_frame(tmp / video_name, tmp / "preview.jpg"):
             project["preview"] = "preview.jpg"
         (tmp / "project.json").write_text(json.dumps(project, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o755)
@@ -893,8 +970,13 @@ def remove_local_item(item: WallpaperItem) -> tuple[bool, str]:
     save_state(st)
     if in_use and st.get("enabled"):
         start_or_restart_daemon(st, sync_theme=False)  # stops the engine if nothing is left
+    fallback_still = STILLS_DIR / f"fallback-{hashlib.sha1(str(item.folder).encode()).hexdigest()[:12]}.png"
+    still_file = still_cache_path(item)
+    thumb_file = thumb_cache_path(item)
     shutil.rmtree(item.folder, ignore_errors=True)
-    thumb_cache_path(item).unlink(missing_ok=True)
+    thumb_file.unlink(missing_ok=True)
+    still_file.unlink(missing_ok=True)
+    fallback_still.unlink(missing_ok=True)
     return True, f"Removed “{item.title}”."
 
 
@@ -973,15 +1055,38 @@ def parse_workshop_page(html: str) -> WorkshopPage:
     raise ValueError("Steam did not return a readable Workshop page. Retry or browse in Steam.")
 
 
+STEAM_ALLOWED_HOSTS = frozenset({
+    "steamcommunity.com",
+    "images.steamusercontent.com",
+    "steamuserimages-a.akamaihd.net",
+})
+STEAM_PREVIEW_HOSTS = frozenset({
+    "images.steamusercontent.com",
+    "steamuserimages-a.akamaihd.net",
+})
+WS_THUMBS_DIR = CACHE_DIR / "workshop-thumbs"
+
+
+def _is_valid_image_bytes(data: bytes) -> bool:
+    if data.startswith((b"GIF8", b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+        return True
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
 def _steam_get(url: str, limit: int) -> bytes:
+    from urllib.parse import urljoin, urlsplit
     from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-    class NoRedirect(HTTPRedirectHandler):
-        def redirect_request(self, *_args: Any) -> None:
-            return None
+    class SafeSteamRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Request | None:
+            resolved = urljoin(req.full_url, newurl)
+            parsed = urlsplit(resolved)
+            if parsed.scheme != "https" or parsed.hostname not in STEAM_ALLOWED_HOSTS:
+                return None
+            return super().redirect_request(req, fp, code, msg, headers, resolved)
 
     request = Request(url, headers={"User-Agent": "WM-Wallpaper-Engine/1.0"})
-    with build_opener(NoRedirect).open(request, timeout=12) as response:
+    with build_opener(SafeSteamRedirect).open(request, timeout=12) as response:
         body = response.read(limit + 1)
     if len(body) > limit:
         raise ValueError("Steam response exceeded the size limit.")
@@ -1006,12 +1111,43 @@ def workshop_search(query: str, page: int = 1, sort: str = "textsearch", tag: st
 
 
 def workshop_preview(url: str) -> bytes:
-    # The preview URL comes from remote metadata. Only fetch Steam-hosted images.
-    if not re.fullmatch(r"https://images\.steamusercontent\.com/ugc/[0-9]+/[a-fA-F0-9]+/?", url):
+    from urllib.parse import urlsplit
+
+    if not steam_enabled():
         return b""
-    data = _steam_get(url + "?imw=480&imh=270&ima=fit&impolicy=Letterbox", 4 * 1024 * 1024)
-    if not data.startswith((b"GIF8", b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+    # The preview URL comes from remote metadata. Only fetch Steam-hosted UGC images.
+    parsed = urlsplit((url or "").strip())
+    if parsed.scheme != "https" or parsed.hostname not in STEAM_PREVIEW_HOSTS:
         return b""
+    if not re.fullmatch(r"/ugc/[0-9]+/[a-fA-F0-9]+/?", parsed.path):
+        return b""
+
+    clean_path = parsed.path.rstrip("/") + "/"
+    cache_key = hashlib.sha1(clean_path.encode("utf-8")).hexdigest()[:20]
+    cached_file = WS_THUMBS_DIR / f"{cache_key}.img"
+    if cached_file.is_file():
+        try:
+            cached = cached_file.read_bytes()
+            if _is_valid_image_bytes(cached):
+                return cached
+        except OSError:
+            pass
+
+    fetch_url = f"https://{parsed.hostname}{clean_path}?imw=480&imh=270&ima=fit&impolicy=Letterbox"
+    data = _steam_get(fetch_url, 4 * 1024 * 1024)
+    if not _is_valid_image_bytes(data):
+        return b""
+    try:
+        WS_THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".ws-", dir=WS_THUMBS_DIR)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp_name, cached_file)
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
+    except OSError:
+        pass
     return data
 
 
@@ -1042,6 +1178,8 @@ def open_in_steam(uri: str) -> bool:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        cwd=str(HOME),
+        env=clean_external_env(),
         start_new_session=True,
     )
     return True
@@ -1266,7 +1404,8 @@ static void *worker(void *arg) {
 __attribute__((constructor))
 static void init_memopt(void) {
     if (!program_invocation_short_name ||
-        strcmp(program_invocation_short_name, "linux-wallpaperengine") != 0) {
+        (strcmp(program_invocation_short_name, "linux-wallpaperengine") != 0 &&
+         strcmp(program_invocation_short_name, ".linux-wallpaperengine-wrapped") != 0)) {
         return;
     }
     mallopt(M_ARENA_MAX, 2);
@@ -1314,7 +1453,7 @@ def ensure_memopt_preload() -> Path | None:
             os.replace(tmp_so, MEMOPT_SO)
             atomic_write_text(stamp_file, MEMOPT_SRC_VERSION + "\n")
             return MEMOPT_SO
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
     finally:
         tmp_so.unlink(missing_ok=True)
@@ -1512,26 +1651,31 @@ def build_engine_command(
     ):
         cmd.append("--no-audio-processing")
 
-    # Apply saved per-wallpaper properties
+    # Apply saved per-wallpaper properties. Give the focused/primary wallpaper
+    # precedence when two active wallpapers share a generic property name
+    # (e.g. schemecolor, bloom), while still keeping all unique keys from every screen.
     saved_props_all = state.get("properties") or {}
-    applied_prop_keys: set[str] = set()
-    for item in active_items:
+    merged_props: dict[str, str] = {}
+    ordered_items = [it for it in active_items if it is not primary_item]
+    if primary_item is not None:
+        ordered_items.append(primary_item)
+    for item in ordered_items:
         item_saved = saved_props_all.get(item.key)
         if not isinstance(item_saved, dict):
             continue
         prop_types = {p.key: p.prop_type for p in item.properties}
         for pkey, pval in item_saved.items():
-            if pkey in applied_prop_keys or pkey not in prop_types:
+            if pkey not in prop_types:
                 continue
             ptype = prop_types[pkey]
             if ptype == "group":
                 continue
-            applied_prop_keys.add(pkey)
-            cmd += ["--set-property", f"{pkey}={format_property_value(ptype, pval)}"]
+            merged_props[pkey] = format_property_value(ptype, pval)
+    for pkey, formatted in merged_props.items():
+        cmd += ["--set-property", f"{pkey}={formatted}"]
 
     if screenshot_target is not None:
         STILLS_DIR.mkdir(parents=True, exist_ok=True)
-        screenshot_target.unlink(missing_ok=True)
         cmd += ["--screenshot", str(screenshot_target), "--screenshot-delay", "30"]
 
     return cmd, primary_item
@@ -1579,7 +1723,7 @@ def _sync_occlusion_watcher(state: dict[str, Any]) -> None:
         state.get("enabled", False)
         and not state.get("suspended_for_performance", False)
         and state.get("auto_unload", "off") in ("fullscreen", "tiled")
-        and shutil.which("mmsg")
+        and is_mangowm_session()
     )
     wpid_file = rt / "wallpaperengine-occlusion.pid.json"
     if not want:
@@ -1597,13 +1741,14 @@ def _sync_occlusion_watcher(state: dict[str, Any]) -> None:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        cwd=str(HOME),
         start_new_session=True,
         close_fds=True,
     )
 
 
 def engine_spawn_env(state: dict[str, Any], has_web: bool) -> dict[str, str]:
-    env = dict(os.environ)
+    env = clean_external_env()
     if state.get("memory_saver", True):
         env["MALLOC_ARENA_MAX"] = "2"
         env["MALLOC_MMAP_THRESHOLD_"] = "65536"
@@ -1689,6 +1834,8 @@ def start_or_restart_daemon(
         fcntl.flock(lock, fcntl.LOCK_EX)
         _stop_running_unlocked(rt)
         (rt / "wallpaperengine.occluded").unlink(missing_ok=True)
+        if shot_path is not None:
+            shot_path.unlink(missing_ok=True)
 
         with log_path.open("w", encoding="utf-8") as log_handle:
             os.chmod(log_path, 0o600)
@@ -1699,6 +1846,7 @@ def start_or_restart_daemon(
                 stdin=subprocess.DEVNULL,
                 stdout=log_handle,
                 stderr=log_handle,
+                cwd=str(HOME),
                 env=spawn_env,
                 start_new_session=True,
                 close_fds=True,
@@ -1743,6 +1891,7 @@ def start_or_restart_daemon(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            cwd=str(HOME),
             start_new_session=True,
             close_fds=True,
         )
@@ -1856,7 +2005,7 @@ def _monitors_all_covered(target_monitors: set[str], policy: str) -> bool:
 
 def _run_occlusion_watcher() -> int:
     """Event-driven watcher (no GTK import) that unloads engine to 0 MB when covered."""
-    if not shutil.which("mmsg"):
+    if not is_mangowm_session():
         return 0
     rt = runtime_dir()
     rt.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1930,6 +2079,7 @@ def _run_occlusion_watcher() -> int:
 
     try:
         import select
+        consecutive_eofs = 0
         while evaluate():
             if watch_proc is None or watch_proc.poll() is not None:
                 watch_proc = subprocess.Popen(
@@ -1946,7 +2096,12 @@ def _run_occlusion_watcher() -> int:
             if ready:
                 line = watch_proc.stdout.readline()
                 if not line:
+                    consecutive_eofs += 1
+                    if consecutive_eofs >= 5:
+                        break
                     time.sleep(0.5)
+                    continue
+                consecutive_eofs = 0
                 # Drain any burst of rapid events in one batch
                 while select.select([watch_proc.stdout], [], [], 0.15)[0]:
                     if not watch_proc.stdout.readline():
@@ -1963,7 +2118,7 @@ def _run_occlusion_watcher() -> int:
 def theme_hook() -> list[str] | None:
     """Command that recolors the desktop from an image (image path is appended)."""
     if shutil.which("wallust"):
-        return ["wallust", "run"]
+        return ["wallust", "run", "-s", "-q"]
     return None
 
 
@@ -2065,6 +2220,20 @@ def clear_monitor(target: str = "all") -> tuple[bool, str]:
     return start_or_restart_daemon(st, sync_theme=False)
 
 
+def _stop_preview_window() -> None:
+    rt = runtime_dir()
+    pfile = rt / "wallpaperengine-preview.pid.json"
+    if pfile.is_file():
+        try:
+            rec = json.loads(pfile.read_text(encoding="utf-8"))
+            pid = int(rec.get("pid", 0))
+            if isinstance(pid, int) and pid > 0:
+                terminate_pid(pid, rec.get("start"), timeout_sec=1.0)
+        except (OSError, ValueError, TypeError):
+            pass
+        pfile.unlink(missing_ok=True)
+
+
 def preview_in_window(item: WallpaperItem, state: dict[str, Any] | None = None) -> None:
     st = state if state is not None else load_state()
     binary = shutil.which("linux-wallpaperengine") or "/usr/bin/linux-wallpaperengine"
@@ -2086,13 +2255,27 @@ def preview_in_window(item: WallpaperItem, state: dict[str, Any] | None = None) 
         if k in prop_types and prop_types[k] != "group":
             cmd += ["--set-property", f"{k}={format_property_value(prop_types[k], v)}"]
     cmd.append(item.bg_arg)
-    subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    _stop_preview_window()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=str(HOME),
+            env=clean_external_env(),
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        raise ValueError("linux-wallpaperengine is not installed.") from exc
+    if isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+        rt = runtime_dir()
+        rt.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_text(
+            rt / "wallpaperengine-preview.pid.json",
+            json.dumps({"pid": proc.pid, "start": process_starttime(proc.pid)}) + "\n",
+            mode=0o600,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2193,7 +2376,10 @@ def run_quick_menu() -> int:
             check=False,
         )
     elif shutil.which("fuzzel"):
-        payload = "\n".join(" ".join(lbl.splitlines()) for lbl, _, _ in entries)
+        payload_lines = []
+        for lbl, icon, _ in entries:
+            clean = " ".join(lbl.splitlines())
+            payload_lines.append(f"{clean}\0icon\x1f{icon}" if icon else clean)
         res = subprocess.run(
             [
                 "fuzzel",
@@ -2202,7 +2388,7 @@ def run_quick_menu() -> int:
                 "--prompt",
                 f"Wallpaper Engine ({foc}) ❯ ",
             ],
-            input=payload,
+            input="\n".join(payload_lines),
             text=True,
             capture_output=True,
             check=False,
@@ -2221,6 +2407,7 @@ def run_quick_menu() -> int:
         return launch_gui()
     if action == "random":
         if not catalog:
+            notify("Wallpaper Engine", "No wallpapers in your library yet.", "critical")
             return 1
         pick = random.choice(catalog)
         ok, msg = assign_and_apply(pick, target=str(arg))
@@ -2321,11 +2508,17 @@ def launch_gui(toggle: bool = False) -> int:
     rt = runtime_dir()
     rt.mkdir(mode=0o700, parents=True, exist_ok=True)
     gui_pid_file = rt / "wallpaperengine-gui.pid.json"
-    atomic_write_text(
-        gui_pid_file,
-        json.dumps({"pid": os.getpid(), "start": process_starttime(os.getpid())}) + "\n",
-        mode=0o600,
-    )
+
+    def _unlink_own_gui_pid() -> None:
+        if not gui_pid_file.is_file():
+            return
+        try:
+            rec = json.loads(gui_pid_file.read_text(encoding="utf-8"))
+            if int(rec.get("pid", 0)) != os.getpid():
+                return
+        except (OSError, ValueError, TypeError):
+            pass
+        gui_pid_file.unlink(missing_ok=True)
 
     def texture_from_pixbuf(pix: GdkPixbuf.Pixbuf) -> Gdk.Texture:
         fmt = Gdk.MemoryFormat.R8G8B8A8 if pix.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
@@ -2363,11 +2556,25 @@ def launch_gui(toggle: bool = False) -> int:
                 min(808, round(focused.height / scale * 0.9)),
             )
             self.connect("map", self._on_map)
+            atomic_write_text(
+                gui_pid_file,
+                json.dumps({"pid": os.getpid(), "start": process_starttime(os.getpid())}) + "\n",
+                mode=0o600,
+            )
+            self.sigterm_source = 0
+            if hasattr(GLib, "unix_signal_add"):
+                self.sigterm_source = GLib.unix_signal_add(
+                    GLib.PRIORITY_DEFAULT,
+                    signal.SIGTERM,
+                    lambda *_: (self.close(), GLib.SOURCE_REMOVE)[1],
+                )
             self.catalog: list[WallpaperItem] = []
             self.selected_item: WallpaperItem | None = None
             self.visible_keys: set[str] = set()
             self.favorites: set[str] = set()
             self.feedback_timer = 0
+            self.restart_timer_id = 0
+            self.ws_poll_timers: dict[str, int] = {}
             self.thumb_generation = 0
             self.displayed_assignments: dict[str, str] | None = None
             self.card_widgets: dict[str, Gtk.FlowBoxChild] = {}
@@ -2392,12 +2599,16 @@ def launch_gui(toggle: bool = False) -> int:
             # constraint after the first frame so users can still resize it.
             if self.get_resizable():
                 return
+            clock = self.get_frame_clock()
+            if clock is None:
+                GLib.idle_add(lambda: (self.set_resizable(True), False)[1])
+                return
 
-            def allow_resize(clock: Gdk.FrameClock) -> None:
-                clock.disconnect(handler)
+            def allow_resize(clk: Gdk.FrameClock) -> None:
+                clk.disconnect(handler)
                 self.set_resizable(True)
 
-            handler = self.get_frame_clock().connect("after-paint", allow_resize)
+            handler = clock.connect("after-paint", allow_resize)
 
         def _apply_css(self) -> None:
             self.add_css_class("wmwe")
@@ -2775,6 +2986,7 @@ def launch_gui(toggle: bool = False) -> int:
             self.ws_query = ""
             self.ws_pictures: dict[str, Gtk.Picture] = {}
             self.ws_selected: WorkshopResult | None = None
+            self.ws_search_set_id = ""
             self.ws_downloading = False
             panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["library"])
             bar = Gtk.Box(spacing=8, margin_start=20, margin_end=20, margin_top=14, margin_bottom=12)
@@ -2795,6 +3007,7 @@ def launch_gui(toggle: bool = False) -> int:
             self.ws_grid = self._new_grid()
             self.ws_grid.set_selection_mode(Gtk.SelectionMode.SINGLE)
             self.ws_grid.connect("selected-children-changed", self._select_result)
+            self.ws_grid.connect("child-activated", lambda *_: self._on_workshop_download())
             self.ws_scroll.set_child(self.ws_grid)
             panel.append(self.ws_scroll)
             self.ws_message = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, vexpand=True,
@@ -2940,7 +3153,15 @@ def launch_gui(toggle: bool = False) -> int:
             self.ws_retry.set_visible(retry)
 
         def _submit_search(self, *_args: Any) -> None:
-            self._search_workshop(self.ws_search.get_text().strip(), 1)
+            query = self.ws_search.get_text().strip()
+            pasted_wid = parse_workshop_id(query)
+            if pasted_wid:
+                self.ws_search_set_id = pasted_wid
+                self.ws_entry.set_text(pasted_wid)
+            elif self.ws_search_set_id and self.ws_entry.get_text().strip() == self.ws_search_set_id:
+                self.ws_search_set_id = ""
+                self.ws_entry.set_text("")
+            self._search_workshop(query, 1)
 
         def _change_page(self, delta: int) -> None:
             if self.ws_page:
@@ -3073,13 +3294,11 @@ def launch_gui(toggle: bool = False) -> int:
             return False
 
         def _on_steam_toggled(self, _sw: Gtk.Switch, active: bool) -> bool:
-            st = load_state()
-            if st["steam_integration"] != active:
-                st["steam_integration"] = bool(active)
-                save_state(st)
-            self.state_data["steam_integration"] = bool(active)
+            st = self._mutate_state(lambda s: s.__setitem__("steam_integration", bool(active)))
             self._sync_steam_controls()
             self.reload_catalog()
+            if not active and (st.get("enabled") or session_engine_pids()):
+                self._restart_bg(sync_theme=False)
             return False
 
         def _on_add_videos_clicked(self, *_args: Any) -> None:
@@ -3199,20 +3418,25 @@ def launch_gui(toggle: bool = False) -> int:
 
         def _wait_for_steam_download(self, wid: str) -> None:
             """Poll (only while the launcher is open) until the Steam client finishes the subscription."""
+            if wid in self.ws_poll_timers:
+                return
             deadline = time.monotonic() + 900
 
             def poll() -> bool:
                 if not steam_enabled():
+                    self.ws_poll_timers.pop(wid, None)
                     return False
                 if workshop_item_dir(wid):
+                    self.ws_poll_timers.pop(wid, None)
                     self._show_workshop_item(wid, f"Steam finished downloading {wid}.")
                     return False
                 if time.monotonic() > deadline:
+                    self.ws_poll_timers.pop(wid, None)
                     self.ws_status.set_text(f"Still waiting on Steam for {wid}; press Refresh once it finishes.")
                     return False
                 return True
 
-            GLib.timeout_add_seconds(3, poll)
+            self.ws_poll_timers[wid] = GLib.timeout_add_seconds(3, poll)
 
         def _show_workshop_item(self, wid: str, msg: str) -> None:
             self._clear_filters()
@@ -3278,7 +3502,7 @@ def launch_gui(toggle: bool = False) -> int:
                 "notify::selected",
                 lambda w, _: self._on_auto_unload_changed(unload_modes[w.get_selected()][0]),
             )
-            has_mmsg = shutil.which("mmsg") is not None
+            has_mmsg = is_mangowm_session()
             ul_dd.set_sensitive(has_mmsg)
             add_row(
                 ram_card,
@@ -3293,7 +3517,7 @@ def launch_gui(toggle: bool = False) -> int:
 
             fps_spin = Gtk.SpinButton.new_with_range(15, 240, 5)
             fps_spin.set_value(int(self.state_data.get("fps", 30)))
-            fps_spin.connect("value-changed", lambda w: self._save_engine_setting("fps", int(w.get_value())))
+            fps_spin.connect("value-changed", lambda w: self._save_engine_setting("fps", int(w.get_value()), debounce=True))
             add_row(perf_card, "Frame Rate Limit (FPS)", fps_spin)
 
             fps_presets = Gtk.Box(spacing=4)
@@ -3357,7 +3581,7 @@ def launch_gui(toggle: bool = False) -> int:
             vol_scale.set_size_request(140, -1)
             vol_scale.set_draw_value(True)
             vol_scale.set_value_pos(Gtk.PositionType.LEFT)
-            vol_scale.connect("value-changed", lambda w: self._save_engine_setting("volume", int(w.get_value()), live=False))
+            vol_scale.connect("value-changed", lambda w: self._save_engine_setting("volume", int(w.get_value()), debounce=True))
             add_row(audio_card, "Volume", vol_scale)
 
             automute_sw = Gtk.Switch(active=bool(self.state_data.get("automute", True)))
@@ -3834,7 +4058,8 @@ def launch_gui(toggle: bool = False) -> int:
                     spin.connect(
                         "value-changed",
                         lambda w, it=item, pk=prop.key, pr=prop.precision: self._set_item_prop(
-                            it, pk, round(w.get_value(), pr) if pr > 0 else int(round(w.get_value()))
+                            it, pk, round(w.get_value(), pr) if pr > 0 else int(round(w.get_value())),
+                            debounce=True,
                         ),
                     )
                     row.append(spin)
@@ -3880,7 +4105,11 @@ def launch_gui(toggle: bool = False) -> int:
                     entry.set_width_chars(12)
                     entry.connect(
                         "changed",
-                        lambda w, it=item, pk=prop.key: self._set_item_prop(it, pk, w.get_text(), live=False),
+                        lambda w, it=item, pk=prop.key: self._set_item_prop(it, pk, w.get_text(), debounce=True),
+                    )
+                    entry.connect(
+                        "activate",
+                        lambda w, it=item, pk=prop.key: self._set_item_prop(it, pk, w.get_text(), live=True),
                     )
                     row.append(entry)
 
@@ -3889,20 +4118,36 @@ def launch_gui(toggle: bool = False) -> int:
 
         def _on_color_prop_changed(self, item: WallpaperItem, key: str, rgba: Any) -> None:
             val = f"{rgba.red:.4f} {rgba.green:.4f} {rgba.blue:.4f}"
-            self._set_item_prop(item, key, val)
+            self._set_item_prop(item, key, val, debounce=True)
 
-        def _set_item_prop(self, item: WallpaperItem, key: str, value: Any, live: bool = True) -> bool:
-            props = self.state_data.setdefault("properties", {})
-            item_map = props.setdefault(item.key, {})
-            item_map[key] = value
-            save_state(self.state_data)
+        def _mutate_state(self, mutator: Any) -> dict[str, Any]:
+            st = load_state()
+            mutator(st)
+            save_state(st)
+            self.state_data = st
+            return st
+
+        def _set_item_prop(
+            self,
+            item: WallpaperItem,
+            key: str,
+            value: Any,
+            live: bool = True,
+            debounce: bool = False,
+        ) -> bool:
+            def update(st: dict[str, Any]) -> None:
+                st.setdefault("properties", {}).setdefault(item.key, {})[key] = value
+
+            self._mutate_state(update)
             if live and self._is_item_currently_active(item):
-                self._restart_bg(sync_theme=False)
+                if debounce:
+                    self._schedule_restart_bg(sync_theme=False)
+                else:
+                    self._restart_bg(sync_theme=False)
             return False
 
         def _reset_item_properties(self, item: WallpaperItem) -> None:
-            (self.state_data.get("properties") or {}).pop(item.key, None)
-            save_state(self.state_data)
+            self._mutate_state(lambda st: (st.get("properties") or {}).pop(item.key, None))
             self._rebuild_properties_panel(item)
             if self._is_item_currently_active(item):
                 self._restart_bg(sync_theme=False)
@@ -3995,54 +4240,56 @@ def launch_gui(toggle: bool = False) -> int:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                cwd=str(HOME),
+                env=clean_external_env(),
                 start_new_session=True,
             )
 
         def _on_fav_toggled(self, btn: Gtk.ToggleButton) -> None:
             if self.updating_controls or not self.selected_item:
                 return
-            favs = list(self.state_data.get("favorites") or [])
             key = self.selected_item.key
-            if btn.get_active():
-                if key not in favs:
-                    favs.append(key)
-                btn.set_icon_name("starred-symbolic")
-            else:
-                favs = [k for k in favs if k != key]
-                btn.set_icon_name("non-starred-symbolic")
-            self.state_data["favorites"] = favs
-            save_state(self.state_data)
-            self.favorites = set(favs)
-            self.card_stars[key].set_visible(btn.get_active())
+            want_fav = bool(btn.get_active())
+
+            def update(st: dict[str, Any]) -> None:
+                favs_list = list(st.get("favorites") or [])
+                if want_fav:
+                    if key not in favs_list:
+                        favs_list.append(key)
+                else:
+                    favs_list = [k for k in favs_list if k != key]
+                st["favorites"] = favs_list
+
+            st = self._mutate_state(update)
+            btn.set_icon_name("starred-symbolic" if want_fav else "non-starred-symbolic")
+            self.favorites = set(st.get("favorites") or [])
+            self.card_stars[key].set_visible(want_fav)
             if self.favorites_only.get_active():
                 self._update_results()
 
         def _on_quick_mute_toggled(self, btn: Gtk.ToggleButton) -> None:
             if self.updating_controls:
                 return
-            self.state_data["silent"] = bool(btn.get_active())
-            save_state(self.state_data)
+            st = self._mutate_state(lambda s: s.__setitem__("silent", bool(btn.get_active())))
             self.refresh_status_banner()
-            if self.state_data.get("enabled"):
+            if st.get("enabled"):
                 self._restart_bg(sync_theme=False)
 
         def _on_sound_switch(self, _sw: Gtk.Switch, active: bool) -> bool:
             if self.updating_controls:
                 return False
-            self.state_data["silent"] = not bool(active)
-            save_state(self.state_data)
+            st = self._mutate_state(lambda s: s.__setitem__("silent", not bool(active)))
             self.refresh_status_banner()
-            if self.state_data.get("enabled"):
+            if st.get("enabled"):
                 self._restart_bg(sync_theme=False)
             return False
 
         def _on_auto_unload_changed(self, policy: str) -> None:
             if self.updating_controls:
                 return
-            self.state_data["auto_unload"] = policy
-            save_state(self.state_data)
-            _sync_occlusion_watcher(self.state_data)
-            if policy == "off" and self.state_data.get("enabled") and not daemon_status()["running"]:
+            st = self._mutate_state(lambda s: s.__setitem__("auto_unload", policy))
+            _sync_occlusion_watcher(st)
+            if policy == "off" and st.get("enabled") and not daemon_status()["running"]:
                 self._restart_bg(sync_theme=False)
             else:
                 self.refresh_status_banner()
@@ -4051,16 +4298,40 @@ def launch_gui(toggle: bool = False) -> int:
             self._save_engine_setting(key, value, live=restart)
             return False
 
-        def _save_engine_setting(self, key: str, value: Any, live: bool = True) -> None:
+        def _save_engine_setting(
+            self,
+            key: str,
+            value: Any,
+            live: bool = True,
+            debounce: bool = False,
+        ) -> None:
             if self.updating_controls:
                 return
-            self.state_data[key] = value
-            save_state(self.state_data)
-            if live and self.state_data.get("enabled"):
-                self._restart_bg(sync_theme=False)
+            st = self._mutate_state(lambda s: s.__setitem__(key, value))
+            if live and st.get("enabled"):
+                if debounce:
+                    self._schedule_restart_bg(sync_theme=False)
+                else:
+                    self._restart_bg(sync_theme=False)
+
+        def _cancel_restart_timer(self) -> None:
+            if self.restart_timer_id:
+                GLib.source_remove(self.restart_timer_id)
+                self.restart_timer_id = 0
+
+        def _schedule_restart_bg(self, sync_theme: bool = False, delay_ms: int = 320) -> None:
+            self._cancel_restart_timer()
+
+            def fire() -> bool:
+                self.restart_timer_id = 0
+                self._restart_bg(sync_theme=sync_theme)
+                return False
+
+            self.restart_timer_id = GLib.timeout_add(delay_ms, fire)
 
         def _restart_bg(self, sync_theme: bool = False) -> None:
-            st_copy = json.loads(json.dumps(self.state_data))
+            self._cancel_restart_timer()
+            st_copy = json.loads(json.dumps(load_state()))
 
             def work() -> tuple[bool, str]:
                 return start_or_restart_daemon(st_copy, sync_theme=sync_theme)
@@ -4117,12 +4388,20 @@ def launch_gui(toggle: bool = False) -> int:
 
         def _on_close(self, *_args: Any) -> bool:
             self._stop_preview_anim()
+            self._cancel_restart_timer()
             self.thumb_generation += 1
             self.ws_generation += 1
             GLib.source_remove(self.status_timer)
             if self.feedback_timer:
                 GLib.source_remove(self.feedback_timer)
-            gui_pid_file.unlink(missing_ok=True)
+                self.feedback_timer = 0
+            for tid in list(self.ws_poll_timers.values()):
+                GLib.source_remove(tid)
+            self.ws_poll_timers.clear()
+            if self.sigterm_source:
+                GLib.source_remove(self.sigterm_source)
+                self.sigterm_source = 0
+            _unlink_own_gui_pid()
             return False
 
     class App(Gtk.Application):
@@ -4139,7 +4418,8 @@ def launch_gui(toggle: bool = False) -> int:
     try:
         return int(app.run([]))
     finally:
-        gui_pid_file.unlink(missing_ok=True)
+        if app.win is not None:
+            _unlink_own_gui_pid()
 
 
 # ---------------------------------------------------------------------------
@@ -4297,6 +4577,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.action != "status":
             state["steam_integration"] = args.action == "on"
             save_state(state)
+            if not state["steam_integration"] and (state.get("enabled") or session_engine_pids()):
+                start_or_restart_daemon(state, sync_theme=False)
         print(f"Steam integration: {'on' if state.get('steam_integration', True) else 'off'}"
               f" · assets: {find_assets_dir() or 'not found (video wallpapers only)'}")
         return 0
@@ -4411,12 +4693,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.login:
             if not state.get("autostart", True) or not state.get("enabled", False):
                 return 0
-            # Wait briefly for MangoWM IPC & outputs to come up at login
+            # Wait briefly for Wayland compositor outputs to come up at login
             for _ in range(30):
-                if shutil.which("mmsg"):
-                    r = subprocess.run(["mmsg", "get", "all-monitors"], capture_output=True, check=False)
-                    if r.returncode == 0 and r.stdout.strip():
-                        break
+                mons = get_monitors()
+                if any(m.name != "default" for m in mons):
+                    break
                 time.sleep(0.2)
             # Stay paused if a performance/game mode suspended us (resume-performance restarts it)
             if state.get("suspended_for_performance"):

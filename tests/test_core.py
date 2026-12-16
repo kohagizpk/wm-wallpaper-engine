@@ -221,6 +221,133 @@ class CoreTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("off", msg)
 
+    def test_malformed_project_json_does_not_crash_scan(self):
+        ws = self.home / ".local/share/Steam/steamapps/workshop/content/431960"
+        null_props = ws / "111111"
+        null_props.mkdir(parents=True)
+        (null_props / "project.json").write_text(json.dumps({
+            "title": "Null Props",
+            "type": "scene",
+            "general": {
+                "properties": {
+                    "strength": {
+                        "type": "slider",
+                        "order": None,
+                        "min": None,
+                        "max": -5,
+                        "step": 0,
+                        "precision": None,
+                        "value": 1,
+                    },
+                },
+            },
+        }))
+        good = ws / "222222"
+        good.mkdir(parents=True)
+        (good / "project.json").write_text('{"title": "Good", "type": "video", "file": "v.mp4"}')
+
+        found = {w.key: w for w in self.we.scan_wallpapers()}
+        self.assertIn("111111", found)
+        self.assertIn("222222", found)
+        prop = found["111111"].properties[0]
+        self.assertLessEqual(prop.min_val, prop.max_val)
+        self.assertGreater(prop.step, 0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg needed")
+    def test_gif_import_keeps_video_path_and_cleans_stills(self):
+        we = self.we
+        gif = self.home / "loop.gif"
+        subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5",
+             "-t", "1", str(gif)],
+            check=True,
+        )
+        item = we.import_video(gif)
+        self.assertIsNotNone(item.video_path)
+        self.assertTrue(item.video_path.is_file())
+        self.assertEqual(item.preview_path.name, "video.gif")
+
+        still = we.still_cache_path(item)
+        still.parent.mkdir(parents=True, exist_ok=True)
+        still.write_bytes(b"still")
+        ok, _ = we.remove_local_item(item)
+        self.assertTrue(ok)
+        self.assertFalse(still.exists())
+
+    def test_workshop_preview_webp_legacy_cdn_and_cache(self):
+        webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x000123456789ab"
+        legacy_url = "https://steamuserimages-a.akamaihd.net/ugc/987654/abcdef0123/?imw=512&imh=512"
+        with patch.object(self.we, "_steam_get", return_value=webp_bytes) as fetch:
+            first = self.we.workshop_preview(legacy_url)
+            second = self.we.workshop_preview(legacy_url)
+            self.assertEqual(first, webp_bytes)
+            self.assertEqual(second, webp_bytes)
+            fetch.assert_called_once()
+            called_url = fetch.call_args.args[0]
+            self.assertEqual(called_url.count("?"), 1)
+            self.assertTrue(called_url.startswith("https://steamuserimages-a.akamaihd.net/ugc/987654/abcdef0123/?"))
+
+        # Even cached/valid Steam URLs must not return data when Steam integration is off.
+        st = self.we.load_state()
+        st["steam_integration"] = False
+        self.we.save_state(st)
+        self.assertEqual(self.we.workshop_preview(legacy_url), b"")
+
+    def test_dual_monitor_properties_prioritize_focused_monitor(self):
+        we = self.we
+        p_color = we.PropertyDef("schemecolor", "color", "Scheme Color", "0 0 0")
+        p_a = we.PropertyDef("only_a", "bool", "Only A", False)
+        p_b = we.PropertyDef("only_b", "bool", "Only B", False)
+        item_a = we.WallpaperItem("a", "/a", "A", "video", "local", self.home, properties=[p_color, p_a])
+        item_b = we.WallpaperItem("b", "/b", "B", "video", "local", self.home, properties=[p_color, p_b])
+        st = we.load_state()
+        st.update(
+            mode="per-monitor",
+            assignments={"DP-1": "a", "DP-2": "b"},
+            properties={
+                "a": {"schemecolor": "1 0 0", "only_a": True},
+                "b": {"schemecolor": "0 0 1", "only_b": True},
+            },
+        )
+        monitors = [
+            we.MonitorInfo("DP-1", x=0, active=False),
+            we.MonitorInfo("DP-2", x=1920, active=True),
+        ]
+        cmd, primary = we.build_engine_command(st, monitors, [item_a, item_b])
+        self.assertEqual(primary.key, "b")
+        self.assertIn("only_a=1", cmd)
+        self.assertIn("only_b=1", cmd)
+        self.assertIn("schemecolor=0 0 1", cmd)
+        self.assertNotIn("schemecolor=1 0 0", cmd)
+
+    def test_mangowm_detection_and_fast_login_restore(self):
+        we = self.we
+        with patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "hypr"}, clear=False):
+            os.environ.pop("MANGO_INSTANCE_SIGNATURE", None)
+            self.assertFalse(we.is_mangowm_session())
+
+        st = we.load_state()
+        st.update(enabled=True, autostart=True, assignments={"DP-1": "clip"})
+        we.save_state(st)
+        with patch.object(we, "get_monitors", return_value=[we.MonitorInfo("DP-1", active=True)]), \
+                patch.object(we, "start_or_restart_daemon", return_value=(True, "ok")) as start, \
+                patch("time.sleep") as sleeper:
+            rc = we.main(["restore", "--login"])
+            self.assertEqual(rc, 0)
+            start.assert_called_once()
+            sleeper.assert_not_called()
+
+    def test_clean_external_env_and_nixos_wrapper(self):
+        self.assertTrue(self.we._is_engine_exe_name(".linux-wallpaperengine-wrapped"))
+        cleaned = self.we.clean_external_env({
+            "APPIMAGE": "/tmp/wm.AppImage",
+            "APPDIR": "/tmp/.mount_wm",
+            "OWD": "/tmp",
+            "ARGV0": "wm",
+            "WAYLAND_DISPLAY": "wayland-1",
+        })
+        self.assertEqual(cleaned, {"WAYLAND_DISPLAY": "wayland-1"})
+
 
 if __name__ == "__main__":
     unittest.main()

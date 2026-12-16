@@ -18,6 +18,7 @@ trap 'rm -rf "$work"' EXIT
 app="$work/AppDir"
 
 install -Dm755 "$repo/wm-wallpaper-engine.py" "$app/usr/bin/wm-wallpaper-engine.py"
+ln -sf wm-wallpaper-engine.py "$app/usr/bin/wm-wallpaper-engine"
 python3 "$repo/wm-wallpaper-engine.py" _icon > "$app/wm-wallpaper-engine.svg"
 install -Dm644 "$app/wm-wallpaper-engine.svg" "$app/usr/share/icons/hicolor/scalable/apps/wm-wallpaper-engine.svg"
 # appimagetool wants a PNG .DirIcon (future releases refuse an SVG one).
